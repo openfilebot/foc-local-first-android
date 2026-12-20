@@ -108,6 +108,9 @@ added to the hedged race for the IPFS path.
 - `space()` — quota / used / count.
 - `FblReader(rootCid, fetchBlock)` — range reads over a Flexible Byte Layout
   (`fbl-v1`) tree, for files stored as many pieces under one root CID; see below.
+- `openFbl(rootCid, manifestRef)` — open a large file end to end: fetch the
+  manifest piece, rebuild the leaf→piece index from it, and range-read the
+  file as one object; see below.
 
 ## FBL — files larger than one piece
 
@@ -129,6 +132,25 @@ required. Intermediate tree nodes are cached per reader instance; leaf
 bytes aren't. The reader accepts bare-bytes, single-link, and inline-bytes
 forms, verifies every fetched leaf against its declared length, and caps
 tree depth (`Fbl.MAX_DEPTH`) and leaf count (`Fbl.MAX_LEAVES`).
+
+Apps normally don't wire that fetcher by hand. Uploads store the FBL
+blocks plus an ordered leaf→piece index in one manifest piece (for Haven
+uploads, the gated record's existing `piece` locator points at it), and
+`FocCache.openFbl` resolves the whole layout through the cache:
+
+```kotlin
+val reader = cache.openFbl(rootCid, PieceRef(manifestPieceCid, 0, emptyList()))
+val bytes = reader.readAt(offset, length)  // blocking; call off the main thread
+```
+
+`openFbl` unwraps the manifest's single-block CAR (`CarV1`), rebuilds the
+leaf list from the manifest's `haven_fbl_piece_index` block
+(`FblManifest.leafPiecesFromManifest`), serves intermediate nodes from
+the manifest, and fetches each leaf's piece local-first. A piece with no
+index block isn't an FBL manifest — `openFbl` throws
+`FblInvalidNodeException` and the caller keeps its legacy single-piece
+path. `FblCids.isFblRootCandidate` (dag-cbor roots only) is a cheap
+pre-filter for deciding whether to try; the index block is the proof.
 
 **Length is not secure** (FBL spec): declared lengths are hints verified
 leaf-by-leaf on read. Never use `size()` for quota, billing, buffer

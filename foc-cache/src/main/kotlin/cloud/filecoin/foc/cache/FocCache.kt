@@ -182,6 +182,70 @@ class FocCache private constructor(
     fun openSeekable(ref: PieceRef): SeekablePiece =
         SeekablePiece(net.openLive(ref, TransferPriority.FOREGROUND))
 
+    /**
+     * Opens an [FblReader] over a file stored as many pieces under one FBL
+     * root CID (see [Fbl] / `fbl-v1`), resolving everything through this
+     * cache:
+     *
+     *  1. [manifestRef] — the piece holding the FBL manifest CAR — is
+     *     fetched local-first and unwrapped ([CarV1.unwrapPayload]).
+     *  2. The manifest's piece-index block rebuilds the ordered leaf→piece
+     *     list ([FblManifest.leafPiecesFromManifest]). No index block means
+     *     the piece is not an FBL manifest: [FblInvalidNodeException] is
+     *     thrown and the caller keeps its legacy single-piece path. The
+     *     index block is the proof, never the root CID's codec alone —
+     *     [FblCids.isFblRootCandidate] is only a pre-filter for deciding
+     *     whether this call is worth making.
+     *  3. The returned reader serves intermediate nodes from the manifest
+     *     in memory and leaf blocks by fetching each leaf's piece
+     *     local-first (`PieceRef(pieceCid, 0, emptyList())`, inheriting
+     *     [manifestRef]'s chain/CDN settings; providers resolve from the
+     *     PieceCID alone) and unwrapping its single-block CAR.
+     *
+     * [FblReader.readAt] is blocking; call it off the main thread. Declared
+     * lengths are verified per leaf on read and must never drive quota or
+     * billing (FBL spec: length is not secure).
+     *
+     * @throws FblInvalidNodeException if the fetched piece is not an FBL manifest.
+     */
+    suspend fun openFbl(rootCid: ByteArray, manifestRef: PieceRef): FblReader {
+        val manifestBytes = CarV1.unwrapPayload(get(manifestRef))
+        val manifest = CarV1.parse(manifestBytes)
+        val leaves = FblManifest.leafPiecesFromManifest(rootCid, manifest.blocks)
+            ?: throw FblInvalidNodeException(
+                "piece ${manifestRef.pieceCid} is not an FBL manifest " +
+                    "(no ${FblManifest.INDEX_MARKER} index block)",
+            )
+        val byCid = HashMap<String, FblLeaf>(leaves.size)
+        for (leaf in leaves) byCid[leaf.cid.toHexKey()] = leaf
+        return FblReader(rootCid) { cid ->
+            val node = manifest.block(cid)
+            if (node != null) {
+                node
+            } else {
+                val leaf = byCid[cid.toHexKey()]
+                    ?: throw FblInvalidNodeException(
+                        "no piece known for FBL block ${FblCids.encode(cid)}",
+                    )
+                val leafRef = PieceRef(
+                    pieceCid = leaf.pieceCid,
+                    size = 0,
+                    providerServiceUrls = emptyList(),
+                    walletAddress = manifestRef.walletAddress,
+                    cdnEnabled = manifestRef.cdnEnabled,
+                    chain = manifestRef.chain,
+                    trustlessGateways = manifestRef.trustlessGateways,
+                )
+                val pieceBytes = kotlinx.coroutines.runBlocking { get(leafRef) }
+                CarV1.unwrapPayload(pieceBytes)
+            }
+        }
+    }
+
+    /** String-CID form of [openFbl]; [rootCid] is a base32 CIDv1 (`baf…`). */
+    suspend fun openFbl(rootCid: String, manifestRef: PieceRef): FblReader =
+        openFbl(FblCids.decode(rootCid), manifestRef)
+
     /** Offline-friendly existence check; touches only the local metadata + fs. */
     fun exists(pieceCid: String): Boolean = net.exists(pieceCid)
 
