@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+- **Flexible Byte Layout reader (`FblReader`).** Range reads over an `fbl-v1` tree, for
+  files stored as many pieces under one root CID. Resolves the root into its leaf pieces
+  and serves exact `[offset, offset + length)` reads via a caller-supplied whole-block
+  fetcher, verifies every fetched leaf against its declared length, and caps tree depth
+  and leaf count. Declared lengths are hints, not secure sizes. Correctness is pinned to
+  the shared `fbl-vectors.json` vectors from haven-aol.
+
 ## 0.8.0
 
 - **Demand-prioritized seekable multi-provider streaming (`FocCache.openSeekable` / `SeekablePiece`).**
