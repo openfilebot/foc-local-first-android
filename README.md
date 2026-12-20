@@ -106,6 +106,35 @@ added to the hedged race for the IPFS path.
 - `fetch(ref)` — background warm-up; useful before entering offline mode.
 - `remove(pieceCid)` — evict from local cache.
 - `space()` — quota / used / count.
+- `FblReader(rootCid, fetchBlock)` — range reads over a Flexible Byte Layout
+  (`fbl-v1`) tree, for files stored as many pieces under one root CID; see below.
+
+## FBL — files larger than one piece
+
+Files over the ~1 GiB single-piece cap are stored as many pieces under one
+root CID using the Flexible Byte Layout (`Fbl.LAYOUT_ID = "fbl-v1"`, shared
+with the Python/TypeScript codecs in haven-aol). `FblReader` resolves that
+root into its leaf pieces and serves exact range reads:
+
+```kotlin
+val reader = FblReader(rootCidBytes) { cid -> resolveAndFetch(cid) }
+val size = reader.size()              // declared hint — see warning below
+val bytes = reader.readAt(offset, length)  // blocking; call off the main thread
+```
+
+You supply the whole-block `fetchBlock` (CID bytes → bytes); back it with
+`get(ref)` / `openSeekable(ref)` by resolving each CID to the `PieceRef`
+under which that block was stored. Sub-piece HTTP ranges are never
+required. Intermediate tree nodes are cached per reader instance; leaf
+bytes aren't. The reader accepts bare-bytes, single-link, and inline-bytes
+forms, verifies every fetched leaf against its declared length, and caps
+tree depth (`Fbl.MAX_DEPTH`) and leaf count (`Fbl.MAX_LEAVES`).
+
+**Length is not secure** (FBL spec): declared lengths are hints verified
+leaf-by-leaf on read. Never use `size()` for quota, billing, buffer
+allocation, or piece-size accounting — use actual piece sizes for those.
+Correctness is pinned to the shared `fbl-vectors.json` vectors from
+haven-aol (copied into `foc-cache/src/test/resources/`).
 
 ## `PieceRef` — what the app persists
 
