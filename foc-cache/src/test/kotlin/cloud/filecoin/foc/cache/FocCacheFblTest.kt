@@ -111,7 +111,7 @@ class FocCacheFblTest {
     }
 
     @Test
-    fun missingLeafPieceFailsTheRead() = runBlocking {
+    fun missingLeafPieceFailsTheRead(): Unit = runBlocking {
         val c = case("flat")
         val pieces = piecesFor(c).toMutableMap()
         val dropped = c.getValue("leaves").jsonArray[1].jsonObject
