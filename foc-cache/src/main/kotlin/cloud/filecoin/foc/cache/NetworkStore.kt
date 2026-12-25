@@ -406,6 +406,10 @@ internal class NetworkStore(
             rawFileReady.complete(raw)
             var out: File? = null
             var handedOff: File? = null
+            fun cleanupTemps() {
+                if (raw != handedOff) raw.delete()
+                out?.let { if (it != handedOff) it.delete() }
+            }
             try {
                 remote.fetchTo(ref, raw, control)
                 val finalLen = raw.length()
@@ -443,11 +447,13 @@ internal class NetworkStore(
                     }
                 }
             } catch (t: Throwable) {
+                // Unlink temp files BEFORE waking consumers: they resume on other
+                // threads and must never observe leftover .tmp files.
+                cleanupTemps()
                 completeFailure(t)
                 if (t is CancellationException) throw t
             } finally {
-                if (raw != handedOff) raw.delete()
-                out?.let { if (it != handedOff) it.delete() }
+                cleanupTemps()
             }
         }
 

@@ -2,6 +2,9 @@ package cloud.filecoin.foc.cache
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -410,17 +413,27 @@ class FocCache private constructor(
             return net.isAvailable(ref)
         }
         val leaves = inspectCachedManifest(ref.pieceCid)?.leaves ?: return true
-        val missing = leaves.firstOrNull { !local.hasBlock(it.pieceCid) } ?: return true
-        val missingRef = PieceRef(
-            pieceCid = missing.pieceCid,
-            size = 0,
-            providerServiceUrls = ref.providerServiceUrls,
-            walletAddress = ref.walletAddress,
-            cdnEnabled = ref.cdnEnabled,
-            chain = ref.chain,
-            trustlessGateways = ref.trustlessGateways,
-        )
-        return net.isAvailable(missingRef)
+        val missing = leaves.filter { !local.hasBlock(it.pieceCid) }
+        if (missing.isEmpty()) return true
+        // Every absent leaf must be servable — probing only the first would
+        // report available while a later leaf is gone from every provider.
+        return coroutineScope {
+            missing.map { leaf ->
+                async(Dispatchers.IO) {
+                    net.isAvailable(
+                        PieceRef(
+                            pieceCid = leaf.pieceCid,
+                            size = 0,
+                            providerServiceUrls = ref.providerServiceUrls,
+                            walletAddress = ref.walletAddress,
+                            cdnEnabled = ref.cdnEnabled,
+                            chain = ref.chain,
+                            trustlessGateways = ref.trustlessGateways,
+                        ),
+                    )
+                }
+            }.awaitAll().all { it }
+        }
     }
 
     /**
