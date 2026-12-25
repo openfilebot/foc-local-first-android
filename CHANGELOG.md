@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0
+
+- **Lifecycle-managed FBL sessions (`FocCache.openFblSession` / `FblSession`) and residency tracking (`FocCache.fblResidency`, `hasCompleteContent`, `streamFbl`).**
+  - **True multi-piece residency (`FblResidency`):** `fblResidency(pieceCid)` inspects a locally cached manifest without network I/O or LRU mutation and distinguishes `MANIFEST_ONLY`, `PARTIAL`, and `COMPLETE`; `hasCompleteContent(pieceCid)` reports `true` for FBL manifests only when the manifest and every leaf piece in `haven_fbl_piece_index` are present on disk; `isAvailable(ref)` probes missing leaf pieces rather than treating a cached manifest alone as locally available.
+  - **2-leaf MRU cache + single-allocation file CAR unwrapping (`CarV1.unwrapPayload(File)`):** eliminates the 32x per-leaf disk/SQLite read amplification during chunked FEE playback and the 9x/27x read/allocation amplification during sequential staging.
+  - **Active-session LRU pinning + demand-aware background leaf prefetch:** open `FblSession`s pin their manifest (primary) and leaves (secondary) in `LocalStore` so playing a multi-part file within quota never evicts its own manifest or opening leaves, prefetch remaining/skipped leaves in the background (halting automatically if the file exceeds total quota), and fire `onVerifiedComplete` once all pieces reside on disk.
+  - **Fast non-manifest prefix rejection (`CarV1.isFblManifestCandidatePrefix` / `openFblSessionOrNull`):** peeks only the first 4 KiB so legacy single-piece media under 16 MiB is never downloaded whole during FBL manifest probing.
+  - **Cancellable streaming (`streamFbl`), interrupt propagation, `providerServiceUrls` inheritance, and leaf SHA-256 verification:** sequential FBL streaming runs in suspending coroutines with zero `runBlocking`, `FblReader` propagates thread interrupts as `InterruptedIOException` with the interrupt flag restored, leaf refs inherit `manifestRef.providerServiceUrls`, and every unwrapped leaf is verified against its raw CIDv1 SHA-256 digest.
+
 ## 0.10.0
 
 - **FBL manifest resolution + `FocCache.openFbl`.** The library now opens a large

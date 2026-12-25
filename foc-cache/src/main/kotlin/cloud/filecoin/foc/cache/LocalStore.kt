@@ -42,6 +42,8 @@ internal class LocalStore internal constructor(
     }
     private val lock = ReentrantLock()
     private val lastAccessClock = AtomicLong(0L)
+    private val primaryPinCounts = HashMap<String, Int>()
+    private val secondaryPinCounts = HashMap<String, Int>()
 
     private fun nextAccessTimestamp(wallMs: Long = Instant.now().toEpochMilli()): Long =
         lastAccessClock.updateAndGet { prev -> if (wallMs > prev) wallMs else prev + 1L }
@@ -57,6 +59,61 @@ internal class LocalStore internal constructor(
         val row = meta.find(pieceCid) ?: return false
         if (isExpired(row.expiresAt)) return false
         return fileFor(pieceCid).isFile
+    }
+
+    /**
+     * Non-touching lookup: returns the stored file if present and unexpired without
+     * updating `last_access_ms` or mutating LRU order (for passive residency checks).
+     */
+    fun peekFile(pieceCid: String): File? {
+        val row = meta.find(pieceCid) ?: return null
+        if (isExpired(row.expiresAt)) return null
+        val f = fileFor(pieceCid)
+        return if (f.isFile) f else null
+    }
+
+    /** Refreshes `last_access_ms` if [pieceCid] is stored and unexpired; returns true on hit. */
+    fun touchIfPresent(pieceCid: String): Boolean {
+        val row = meta.find(pieceCid) ?: return false
+        if (isExpired(row.expiresAt)) return false
+        if (!fileFor(pieceCid).isFile) return false
+        meta.touch(pieceCid, nextAccessTimestamp())
+        return true
+    }
+
+    /**
+     * Soft-pins [primaryCid] (e.g. an open FBL manifest) and [secondaryCids] (its leaf pieces)
+     * while an active multi-piece session is open:
+     *  - LRU eviction always evicts unpinned cache entries first, preventing a large multi-part
+     *    playback from evicting its own manifest or opening leaves when the file fits in quota.
+     *  - If the active multi-part file itself exceeds [quotaBytes], secondary pins fall back to
+     *    LRU eviction ahead of primary pins so playback continues without [QuotaExceededException]
+     *    while keeping the tiny manifest resident.
+     */
+    fun pinSession(primaryCid: String?, secondaryCids: Collection<String>): AutoCloseable {
+        val distinctSecondary = secondaryCids.filter { it != primaryCid }.distinct()
+        lock.withLock {
+            if (primaryCid != null) {
+                primaryPinCounts[primaryCid] = (primaryPinCounts[primaryCid] ?: 0) + 1
+            }
+            for (cid in distinctSecondary) {
+                secondaryPinCounts[cid] = (secondaryPinCounts[cid] ?: 0) + 1
+            }
+        }
+        val released = java.util.concurrent.atomic.AtomicBoolean(false)
+        return AutoCloseable {
+            if (!released.compareAndSet(false, true)) return@AutoCloseable
+            lock.withLock {
+                if (primaryCid != null) {
+                    val next = (primaryPinCounts[primaryCid] ?: 1) - 1
+                    if (next <= 0) primaryPinCounts.remove(primaryCid) else primaryPinCounts[primaryCid] = next
+                }
+                for (cid in distinctSecondary) {
+                    val next = (secondaryPinCounts[cid] ?: 1) - 1
+                    if (next <= 0) secondaryPinCounts.remove(cid) else secondaryPinCounts[cid] = next
+                }
+            }
+        }
     }
 
     /**
@@ -160,6 +217,11 @@ internal class LocalStore internal constructor(
     /**
      * LRU eviction: drop least-recently-accessed pieces until we've freed [needed] bytes. Checks
      * first, so a piece that can't fit evicts nothing. [keep] is the piece being replaced.
+     *
+     * Three priority tiers (oldest-first within each tier):
+     *  1. Unpinned pieces (unrelated cache entries).
+     *  2. Secondary-pinned pieces (leaves of an active FBL session that exceeds [quotaBytes]).
+     *  3. Primary-pinned pieces (active FBL manifest — last resort only).
      */
     private fun evictUntil(needed: Long, keep: String) {
         var available = 0L
@@ -173,14 +235,24 @@ internal class LocalStore internal constructor(
             )
         }
         var freed = 0L
-        meta.forEachByLruAscending { row ->
-            if (freed >= needed) return@forEachByLruAscending false
-            if (row.pieceCid == keep) return@forEachByLruAscending true
-            fileFor(row.pieceCid).delete()
-            meta.delete(row.pieceCid)
-            freed += row.sizeBytes
-            true // keep going
+        fun evictTier(predicate: (String) -> Boolean) {
+            if (freed >= needed) return
+            meta.forEachByLruAscending { row ->
+                if (freed >= needed) return@forEachByLruAscending false
+                val cid = row.pieceCid
+                if (cid == keep || !predicate(cid)) return@forEachByLruAscending true
+                fileFor(cid).delete()
+                meta.delete(cid)
+                freed += row.sizeBytes
+                true
+            }
         }
+        // Pass 1: unpinned entries only.
+        evictTier { cid -> !primaryPinCounts.containsKey(cid) && !secondaryPinCounts.containsKey(cid) }
+        // Pass 2: secondary-pinned leaves (when active FBL file exceeds total quota).
+        evictTier { cid -> !primaryPinCounts.containsKey(cid) }
+        // Pass 3: primary-pinned manifests (last resort).
+        evictTier { true }
     }
 
     // ----------------------------------------------------------------- metadata

@@ -12,6 +12,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
 
 /** CARv1 parsing/unwrapping against the Python-built manifest fixture. */
 class CarV1Test {
@@ -73,5 +74,60 @@ class CarV1Test {
         assertThrows(CarException::class.java) {
             CarV1.parse(manifestCar.copyOf(manifestCar.size - 3))
         }
+    }
+
+    @Test
+    fun unwrapPayloadFromFileMatchesByteArrayAndRejectsBadRoots() {
+        val dir = Files.createTempDirectory("carv1-file").toFile()
+        try {
+            val c = case("flat")
+            val manifestCar = hex(c.getValue("manifestCarHex").jsonPrimitive.content)
+            val manifestPiece = hex(c.getValue("manifestPieceHex").jsonPrimitive.content)
+
+            val pieceFile = dir.resolve("manifest.piece").apply { writeBytes(manifestPiece) }
+            assertArrayEquals(manifestCar, CarV1.unwrapPayload(pieceFile))
+
+            for ((idx, leaf) in c.getValue("leaves").jsonArray.withIndex()) {
+                val o = leaf.jsonObject
+                val data = hex(o.getValue("dataHex").jsonPrimitive.content)
+                val pieceBytes = hex(o.getValue("pieceBytesHex").jsonPrimitive.content)
+                val leafFile = dir.resolve("leaf-$idx.piece").apply { writeBytes(pieceBytes) }
+                assertArrayEquals(data, CarV1.unwrapPayload(leafFile))
+            }
+
+            val raw = "plain bytes, not a car".toByteArray()
+            val rawFile = dir.resolve("raw.bin").apply { writeBytes(raw) }
+            assertArrayEquals(raw, CarV1.unwrapPayload(rawFile))
+
+            val emptyFile = dir.resolve("empty.bin").apply { writeBytes(ByteArray(0)) }
+            assertArrayEquals(ByteArray(0), CarV1.unwrapPayload(emptyFile))
+
+            val dagCborFile = dir.resolve("manifest.car").apply { writeBytes(manifestCar) }
+            assertThrows(CarException::class.java) { CarV1.unwrapPayload(dagCborFile) }
+
+            val truncatedFile = dir.resolve("trunc.piece").apply {
+                writeBytes(manifestPiece.copyOf(manifestPiece.size - 3))
+            }
+            assertThrows(CarException::class.java) { CarV1.unwrapPayload(truncatedFile) }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun isFblManifestCandidatePrefixIdentifiesManifestsAndRejectsLeaves() {
+        val c = case("flat")
+        val manifestPiece = hex(c.getValue("manifestPieceHex").jsonPrimitive.content)
+        val manifestCar = hex(c.getValue("manifestCarHex").jsonPrimitive.content)
+        val leafPiece = hex(
+            c.getValue("leaves").jsonArray[0].jsonObject
+                .getValue("pieceBytesHex").jsonPrimitive.content,
+        )
+
+        assertTrue(CarV1.isFblManifestCandidatePrefix(manifestPiece))
+        assertTrue(CarV1.isFblManifestCandidatePrefix(manifestCar))
+        assertFalse(CarV1.isFblManifestCandidatePrefix(leafPiece))
+        assertFalse(CarV1.isFblManifestCandidatePrefix(byteArrayOf(0xD8.toByte(), 0x60, 0x84.toByte())))
+        assertFalse(CarV1.isFblManifestCandidatePrefix(ByteArray(0)))
     }
 }

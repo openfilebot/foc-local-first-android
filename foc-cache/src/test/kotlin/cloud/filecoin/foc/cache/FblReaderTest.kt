@@ -13,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.InterruptedIOException
 import java.security.MessageDigest
 
 /**
@@ -230,5 +231,20 @@ class FblReaderTest {
             .first { it.getValue("name").jsonPrimitive.content == "negative-length-lie" }
         val (reader, _) = readerFor(vector)
         assertThrows(FblLengthMismatchException::class.java) { reader.readAt(0, 5) }
+    }
+
+    @Test
+    fun interruptedFetchPropagatesInterruptedIOExceptionAndRestoresInterruptFlag() {
+        val data = "abc".toByteArray()
+        val cid = byteArrayOf(1, 0x55, 0x12, 32) + sha256(data)
+        val reader = FblReader(cid) {
+            throw InterruptedException("exoplayer seek interrupt")
+        }
+        try {
+            assertThrows(InterruptedIOException::class.java) { reader.readAt(0, 3) }
+            assertTrue("interrupt status must remain set", Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
     }
 }

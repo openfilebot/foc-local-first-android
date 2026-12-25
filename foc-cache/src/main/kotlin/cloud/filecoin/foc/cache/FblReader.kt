@@ -1,5 +1,8 @@
 package cloud.filecoin.foc.cache
 
+import kotlinx.coroutines.CancellationException
+import java.io.InterruptedIOException
+
 /**
  * Haven-AOL Flexible Byte Layout (FBL) — reader side.
  *
@@ -110,6 +113,15 @@ class FblReader(
         val data = try {
             fetchBlock(cid.copyOf())
         } catch (e: FblException) {
+            throw e
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException(e.message ?: "FBL block fetch interrupted").apply {
+                initCause(e)
+            }
+        } catch (e: InterruptedIOException) {
+            throw e
+        } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             throw FblInvalidNodeException("fetchBlock failed for CID: ${e.message}", e)

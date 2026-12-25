@@ -8,6 +8,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.File
+import java.io.RandomAccessFile
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Public API. This is the class an app calls.
@@ -47,6 +50,15 @@ class FocCache private constructor(
 
     private val net = NetworkStore(local, remote, config)
     private val chunkSize: Int = config.chunkSize
+
+    private class CachedManifestEntry(
+        val fileLen: Long,
+        val lastModified: Long,
+        val rootCid: ByteArray?,
+        val leaves: List<FblLeaf>?,
+    )
+
+    private val manifestMemo = ConcurrentHashMap<String, CachedManifestEntry>()
 
     /**
      * Pre-fill the on-chain SP-registry cache for the given [chains], best-effort, off the
@@ -208,64 +220,263 @@ class FocCache private constructor(
      *
      * @throws FblInvalidNodeException if the fetched piece is not an FBL manifest.
      */
-    suspend fun openFbl(rootCid: ByteArray, manifestRef: PieceRef): FblReader {
-        val manifestBytes = CarV1.unwrapPayload(get(manifestRef))
-        val manifest = CarV1.parse(manifestBytes)
-        val leaves = FblManifest.leafPiecesFromManifest(rootCid, manifest.blocks)
-            ?: throw FblInvalidNodeException(
-                "piece ${manifestRef.pieceCid} is not an FBL manifest " +
-                    "(no ${FblManifest.INDEX_MARKER} index block)",
-            )
-        val byCid = HashMap<String, FblLeaf>(leaves.size)
-        for (leaf in leaves) byCid[leaf.cid.toHexKey()] = leaf
-        return FblReader(rootCid) { cid ->
-            val node = manifest.block(cid)
-            if (node != null) {
-                node
-            } else {
-                val leaf = byCid[cid.toHexKey()]
-                    ?: throw FblInvalidNodeException(
-                        "no piece known for FBL block ${FblCids.encode(cid)}",
-                    )
-                val leafRef = PieceRef(
-                    pieceCid = leaf.pieceCid,
-                    size = 0,
-                    providerServiceUrls = emptyList(),
-                    walletAddress = manifestRef.walletAddress,
-                    cdnEnabled = manifestRef.cdnEnabled,
-                    chain = manifestRef.chain,
-                    trustlessGateways = manifestRef.trustlessGateways,
-                )
-                val pieceBytes = kotlinx.coroutines.runBlocking { get(leafRef) }
-                CarV1.unwrapPayload(pieceBytes)
-            }
-        }
-    }
+    suspend fun openFbl(rootCid: ByteArray, manifestRef: PieceRef): FblReader =
+        createFblSession(
+            rootCid = rootCid,
+            manifestRef = manifestRef,
+            pinInLocalStore = false,
+            prefetchInBackground = false,
+        ).reader
 
     /** String-CID form of [openFbl]; [rootCid] is a base32 CIDv1 (`baf…`). */
     suspend fun openFbl(rootCid: String, manifestRef: PieceRef): FblReader =
         openFbl(FblCids.decode(rootCid), manifestRef)
 
-    /** Offline-friendly existence check; touches only the local metadata + fs. */
+    /**
+     * Opens a lifecycle-managed [FblSession] over an FBL manifest piece:
+     *  - pins the manifest and its leaf pieces in [LocalStore] while open so active playback
+     *    does not evict its own manifest or opening leaves when the file fits in [quotaBytes];
+     *  - caches up to 2 unwrapped leaf payloads in memory and unwraps CAR leaves from disk in
+     *    a single allocation, verifying each leaf's raw SHA-256 CID digest;
+     *  - optionally prefetches remaining leaves in the background from the read cursor and
+     *    fires [FblSession.onVerifiedComplete] once every leaf resides on disk.
+     *
+     * @throws FblInvalidNodeException if [manifestRef] is not an FBL manifest.
+     */
+    suspend fun openFblSession(
+        rootCid: ByteArray,
+        manifestRef: PieceRef,
+        prefetchInBackground: Boolean = true,
+    ): FblSession = createFblSession(
+        rootCid = rootCid,
+        manifestRef = manifestRef,
+        pinInLocalStore = true,
+        prefetchInBackground = prefetchInBackground,
+    )
+
+    /** String-CID form of [openFblSession]; [rootCid] is a base32 CIDv1 (`baf…`). */
+    suspend fun openFblSession(
+        rootCid: String,
+        manifestRef: PieceRef,
+        prefetchInBackground: Boolean = true,
+    ): FblSession = openFblSession(FblCids.decode(rootCid), manifestRef, prefetchInBackground)
+
+    /**
+     * Probes [manifestRef] and opens an [FblSession] if it is an FBL manifest within
+     * [maxManifestBytes], or returns `null` for legacy non-manifest pieces without
+     * downloading multi-megabyte non-manifest pieces whole.
+     *
+     * Reads the FBL root CID directly from the unwrapped manifest CAR header, so records
+     * carrying only the manifest `pieceCid` (e.g. gated records) need no separate root field.
+     */
+    suspend fun openFblSessionOrNull(
+        manifestRef: PieceRef,
+        maxManifestBytes: Long = DEFAULT_MAX_MANIFEST_BYTES,
+        prefetchInBackground: Boolean = true,
+    ): FblSession? = withContext(Dispatchers.IO) {
+        local.peekFile(manifestRef.pieceCid)?.let { cached ->
+            if (cached.length() !in 1..maxManifestBytes) return@withContext null
+            val entry = inspectCachedManifest(manifestRef.pieceCid, maxManifestBytes)
+                ?: return@withContext null
+            val root = entry.rootCid ?: return@withContext null
+            if (entry.leaves == null) return@withContext null
+            return@withContext try {
+                createFblSession(
+                    rootCid = root,
+                    manifestRef = manifestRef,
+                    pinInLocalStore = true,
+                    prefetchInBackground = prefetchInBackground,
+                )
+            } catch (_: FblException) {
+                null
+            } catch (_: CarException) {
+                null
+            }
+        }
+
+        val seekable = openSeekable(manifestRef)
+        try {
+            val total = seekable.awaitTotalBytes()
+            if (total !in 1..maxManifestBytes) return@withContext null
+            val head = seekable.readAt(0, minOf(total, MANIFEST_PREFIX_PROBE_BYTES.toLong()).toInt())
+            if (!CarV1.isFblManifestCandidatePrefix(head)) return@withContext null
+            try {
+                createFblSession(
+                    rootCid = null,
+                    manifestRef = manifestRef,
+                    pinInLocalStore = true,
+                    prefetchInBackground = prefetchInBackground,
+                )
+            } catch (_: FblException) {
+                null
+            } catch (_: CarException) {
+                null
+            }
+        } finally {
+            seekable.close()
+        }
+    }
+
+    /**
+     * Coroutine-cancellable sequential stream over an FBL file's stored bytes (concatenated
+     * verified leaf payloads) in [Config.chunkSize] chunks, reading and unwrapping each leaf
+     * at most once without `runBlocking`.
+     */
+    fun streamFbl(manifestRef: PieceRef, rootCid: ByteArray? = null): Flow<ByteArray> = flow {
+        val session = createFblSession(
+            rootCid = rootCid,
+            manifestRef = manifestRef,
+            pinInLocalStore = true,
+            prefetchInBackground = false,
+        )
+        try {
+            val leaves = session.orderedLeaves
+            if (leaves.size == 1 && leaves[0].length <= 0L) {
+                session.preloadLeafSuspending(leaves[0])
+            }
+            val total = session.size()
+            var offset = 0L
+            var leafCursor = 0L
+            for (leaf in leaves) {
+                val payload = session.preloadLeafSuspending(leaf)
+                val leafEnd = minOf(total, leafCursor + payload.size.toLong())
+                while (offset < leafEnd) {
+                    val step = minOf(chunkSize.toLong(), leafEnd - offset).toInt()
+                    if (step <= 0) break
+                    emit(session.readAt(offset, step))
+                    offset += step
+                }
+                leafCursor = leafEnd
+            }
+            while (offset < total) {
+                val step = minOf(chunkSize.toLong(), total - offset).toInt()
+                if (step <= 0) break
+                emit(session.readAt(offset, step))
+                offset += step
+            }
+        } finally {
+            session.close()
+        }
+    }.flowOn(Dispatchers.IO)
+
+    /**
+     * Local-only FBL residency for [pieceCid], or `null` when [pieceCid] is not cached
+     * locally or is not an FBL manifest. Never hits the network and never mutates LRU order.
+     */
+    fun fblResidency(pieceCid: String): FblResidency? {
+        val leaves = inspectCachedManifest(pieceCid)?.leaves ?: return null
+        var present = 0
+        for (leaf in leaves) {
+            if (local.hasBlock(leaf.pieceCid)) present++
+        }
+        return when (present) {
+            0 -> FblResidency.MANIFEST_ONLY
+            leaves.size -> FblResidency.COMPLETE
+            else -> FblResidency.PARTIAL
+        }
+    }
+
+    /**
+     * True iff [pieceCid] is fully resident on disk:
+     *  - for a legacy single-piece item: the piece itself is present and unexpired;
+     *  - for an FBL manifest piece: the manifest AND every leaf piece in its index are
+     *    present and unexpired ([FblResidency.COMPLETE]).
+     */
+    fun hasCompleteContent(pieceCid: String): Boolean {
+        if (!local.hasBlock(pieceCid)) return false
+        return when (fblResidency(pieceCid)) {
+            null, FblResidency.COMPLETE -> true
+            FblResidency.PARTIAL, FblResidency.MANIFEST_ONLY -> false
+        }
+    }
+
+    /**
+     * Declared stored-byte total from a locally cached FBL manifest, or `null` if [pieceCid]
+     * is not cached or is not an FBL manifest. Hint only (UI progress reporting); never use
+     * for quota, billing, or piece-size verification.
+     */
+    fun declaredFblSize(pieceCid: String): Long? =
+        inspectCachedManifest(pieceCid)?.leaves?.sumOf { it.length }?.takeIf { it > 0L }
+
+    /** Offline-friendly single-piece existence check; touches only the local metadata + fs. */
     fun exists(pieceCid: String): Boolean = net.exists(pieceCid)
 
     /**
-     * Whether this piece can be served right now — locally, or by any remote candidate
-     * the fetch path would try.
+     * Whether this piece (and, for a locally cached FBL manifest, its missing leaf content)
+     * can be served right now — locally, or by any remote candidate the fetch path would try.
      */
-    suspend fun isAvailable(ref: PieceRef): Boolean = net.isAvailable(ref)
+    suspend fun isAvailable(ref: PieceRef): Boolean {
+        if (!local.hasBlock(ref.pieceCid)) {
+            return net.isAvailable(ref)
+        }
+        val leaves = inspectCachedManifest(ref.pieceCid)?.leaves ?: return true
+        val missing = leaves.firstOrNull { !local.hasBlock(it.pieceCid) } ?: return true
+        val missingRef = PieceRef(
+            pieceCid = missing.pieceCid,
+            size = 0,
+            providerServiceUrls = ref.providerServiceUrls,
+            walletAddress = ref.walletAddress,
+            cdnEnabled = ref.cdnEnabled,
+            chain = ref.chain,
+            trustlessGateways = ref.trustlessGateways,
+        )
+        return net.isAvailable(missingRef)
+    }
 
     /**
      * Background prefetch of [ref] into the local cache at [TransferPriority.BACKGROUND].
      * Automatically promoted to [TransferPriority.FOREGROUND] if an interactive caller attaches.
+     * When [ref] is an FBL manifest (and [transform] is null), also prefetches its leaf pieces
+     * while they fit within [quotaBytes].
      */
     suspend fun fetch(ref: PieceRef, transform: PieceTransform? = null) {
         val m = net.materialize(ref, transform, TransferPriority.BACKGROUND)
+        val manifestCached = m.cached
         m.release()
+        if (transform != null || !manifestCached) return
+
+        val leaves = inspectCachedManifest(ref.pieceCid)?.leaves ?: return
+        val pin = local.pinSession(ref.pieceCid, leaves.map { it.pieceCid })
+        try {
+            val resident = HashSet<Int>(leaves.size)
+            for (i in leaves.indices) {
+                if (local.hasBlock(leaves[i].pieceCid)) resident += i
+            }
+            for (i in leaves.indices) {
+                if (i in resident) continue
+                if (resident.any { prev -> !local.hasBlock(leaves[prev].pieceCid) }) break
+                val leaf = leaves[i]
+                val leafRef = PieceRef(
+                    pieceCid = leaf.pieceCid,
+                    size = 0,
+                    providerServiceUrls = ref.providerServiceUrls,
+                    walletAddress = ref.walletAddress,
+                    cdnEnabled = ref.cdnEnabled,
+                    chain = ref.chain,
+                    trustlessGateways = ref.trustlessGateways,
+                )
+                val lm = net.materialize(leafRef, null, TransferPriority.BACKGROUND)
+                val leafWasCached = lm.cached
+                try {
+                    if (!leafWasCached) break
+                    val unwrapped = CarV1.unwrapPayload(lm.file)
+                    verifyRawLeafSha256(leaf.cid, unwrapped, leaf.pieceCid)
+                } finally {
+                    lm.release()
+                }
+                local.touchIfPresent(ref.pieceCid)
+                resident += i
+            }
+        } finally {
+            pin.close()
+        }
     }
 
     /** Drop the piece from local cache (returns true if it was present). */
-    fun remove(pieceCid: String): Boolean = net.remove(pieceCid)
+    fun remove(pieceCid: String): Boolean {
+        manifestMemo.remove(pieceCid)
+        return net.remove(pieceCid)
+    }
 
     /** The quota in force — [Config.quotaBytes], or the value [Config.autoQuota] resolved to. */
     val quotaBytes: Long get() = local.quotaBytes
@@ -291,9 +502,97 @@ class FocCache private constructor(
         (remote as? RemoteStore)?.onNetworkChanged()
     }
 
+    private suspend fun createFblSession(
+        rootCid: ByteArray?,
+        manifestRef: PieceRef,
+        pinInLocalStore: Boolean,
+        prefetchInBackground: Boolean,
+    ): FblSession = withContext(Dispatchers.IO) {
+        val m = net.materialize(manifestRef, null, TransferPriority.FOREGROUND)
+        val manifestBytes = try {
+            CarV1.unwrapPayload(m.file)
+        } finally {
+            m.release()
+        }
+        val manifest = CarV1.parse(manifestBytes)
+        val effectiveRoot = rootCid ?: manifest.root
+        val leaves = FblManifest.leafPiecesFromManifest(effectiveRoot, manifest.blocks)
+            ?: throw FblInvalidNodeException(
+                "piece ${manifestRef.pieceCid} is not an FBL manifest " +
+                    "(no ${FblManifest.INDEX_MARKER} index block)",
+            )
+        FblSession(
+            rootCid = effectiveRoot,
+            manifestRef = manifestRef,
+            manifest = manifest,
+            orderedLeaves = leaves,
+            local = local,
+            net = net,
+            pinInLocalStore = pinInLocalStore,
+            prefetchInBackground = prefetchInBackground,
+        )
+    }
+
+    private fun inspectCachedManifest(
+        pieceCid: String,
+        maxManifestBytes: Long = DEFAULT_MAX_MANIFEST_BYTES,
+    ): CachedManifestEntry? {
+        val file = local.peekFile(pieceCid) ?: run {
+            manifestMemo.remove(pieceCid)
+            return null
+        }
+        val len = file.length()
+        if (len <= 0L || len > maxManifestBytes) return null
+        val mtime = file.lastModified()
+        manifestMemo[pieceCid]?.takeIf { it.fileLen == len && it.lastModified == mtime }
+            ?.let { return it }
+
+        val entry = try {
+            val headLen = minOf(len, MANIFEST_PREFIX_PROBE_BYTES.toLong()).toInt()
+            val head = ByteArray(headLen)
+            RandomAccessFile(file, "r").use { raf -> raf.readFully(head) }
+            if (!CarV1.isFblManifestCandidatePrefix(head)) {
+                CachedManifestEntry(len, mtime, null, null)
+            } else {
+                val car = CarV1.parse(CarV1.unwrapPayload(file))
+                val leaves = FblManifest.leafPiecesFromManifest(car.root, car.blocks)
+                if (leaves != null) {
+                    CachedManifestEntry(len, mtime, car.root.copyOf(), leaves)
+                } else {
+                    CachedManifestEntry(len, mtime, null, null)
+                }
+            }
+        } catch (_: Exception) {
+            CachedManifestEntry(len, mtime, null, null)
+        }
+
+        if (manifestMemo.size >= MAX_MANIFEST_MEMO_ENTRIES) {
+            manifestMemo.clear()
+        }
+        manifestMemo[pieceCid] = entry
+        return entry
+    }
+
+    private fun verifyRawLeafSha256(cid: ByteArray, payload: ByteArray, pieceCid: String) {
+        if (cid.size < 32) throw FblInvalidNodeException("malformed FBL leaf CID")
+        val actual = MessageDigest.getInstance("SHA-256").digest(payload)
+        val off = cid.size - 32
+        for (i in 0 until 32) {
+            if (actual[i] != cid[off + i]) {
+                local.remove(pieceCid)
+                throw FblInvalidNodeException(
+                    "FBL leaf ${FblCids.encode(cid)} failed SHA-256 integrity check",
+                )
+            }
+        }
+    }
+
     internal companion object {
         /** Poll interval for [streamLive] prefix growth; transfer progress itself is event-driven. */
         const val LIVE_POLL_MS = 20L
+        const val DEFAULT_MAX_MANIFEST_BYTES = 16L * 1024 * 1024
+        private const val MANIFEST_PREFIX_PROBE_BYTES = 4096
+        private const val MAX_MANIFEST_MEMO_ENTRIES = 512
 
         /**
          * Host-JVM test factory backed by [InMemoryPieceMetaStore] so [FocCache] orchestration
