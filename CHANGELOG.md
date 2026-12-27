@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.11.1
+
+- **`SeekablePiece` channel-resolve race fix.** `resolveChannelLocked` could open a
+  `RandomAccessFile` on the raw temp path in the gap between `LocalStore.install`'s
+  rename and `live.done` completing, producing a flaky `FileNotFoundException`
+  (observed as `FocCacheFblTest.tamperedLeafPayloadFailsSha256AndIsRemovedFromLocalStore`
+  failing on CI). The resolver now retries on `FileNotFoundException` and lands on the
+  installed cache file once the transfer publishes its result.
+- **`FocCache.remove` cleans up orphaned FBL leaf pieces.** Removing a cached FBL
+  manifest now also removes its indexed leaf pieces (skipping leaves shared with
+  another cached manifest), so deleting a multi-part download actually frees its
+  leaf storage instead of orphaning it until LRU eviction.
+
 ## 0.11.0
 
 - **Lifecycle-managed FBL sessions (`FocCache.openFblSession` / `FblSession`) and residency tracking (`FocCache.fblResidency`, `hasCompleteContent`, `streamFbl`).**

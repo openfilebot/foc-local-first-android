@@ -6,7 +6,7 @@ plugins {
 
 allprojects {
     group = "io.github.haven-hvn"
-    version = "0.11.0"
+    version = "0.11.1"
 }
 
 subprojects {
