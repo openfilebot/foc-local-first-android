@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import java.io.Closeable
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -203,38 +204,57 @@ class SeekablePiece internal constructor(
     }
 
     private fun resolveChannelLocked(): FileChannel {
-        val targetFile: File = if (live.done.isCompleted && !live.done.isCancelled) {
-            val mat = try {
-                live.done.getCompleted()
-            } catch (t: Throwable) {
-                throw wrapFailure(t)
+        var lastMissing: FileNotFoundException? = null
+        // The raw temp path can be renamed into the cache by LocalStore.install (or deleted
+        // on transfer failure) in the gap between the live.done check and the open below.
+        // Re-resolve on FileNotFoundException: by then live.done has almost certainly
+        // completed and mat.file is the stable installed path.
+        repeat(MAX_CHANNEL_RESOLVE_ATTEMPTS) {
+            val targetFile: File = if (live.done.isCompleted && !live.done.isCancelled) {
+                val mat = try {
+                    live.done.getCompleted()
+                } catch (t: Throwable) {
+                    throw wrapFailure(t)
+                }
+                if (retainedMaterialized == null) {
+                    retainedMaterialized = mat
+                }
+                mat.file
+            } else {
+                // Keep an open fd on the raw temp file from the first read: on Linux/Android,
+                // even if `LocalStore.install` atomically renames `raw` -> `pieces/<cid>` concurrently,
+                // the open inode stays valid and readable, and switches to `mat.file` afterwards.
+                try {
+                    live.file.getCompleted()
+                } catch (t: Throwable) {
+                    throw wrapFailure(t)
+                }
             }
-            if (retainedMaterialized == null) {
-                retainedMaterialized = mat
+
+            val currentChannel = openChannel
+            if (currentChannel != null && currentChannel.isOpen && openPath == targetFile) {
+                return currentChannel
             }
-            mat.file
-        } else {
-            // Keep an open fd on the raw temp file from the first read: on Linux/Android,
-            // even if `LocalStore.install` atomically renames `raw` -> `pieces/<cid>` concurrently,
-            // the open inode stays valid and readable, and switches to `mat.file` afterwards.
+
+            closeOpenFileLocked()
             try {
-                live.file.getCompleted()
-            } catch (t: Throwable) {
-                throw wrapFailure(t)
+                val raf = RandomAccessFile(targetFile, "r")
+                openPath = targetFile
+                openRaf = raf
+                openChannel = raf.channel
+                return raf.channel
+            } catch (missing: FileNotFoundException) {
+                lastMissing = missing
+                // Give the transfer a beat to publish live.done (installed file on success,
+                // failure cause on error) before re-resolving.
+                try {
+                    Thread.sleep(1L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
             }
         }
-
-        val currentChannel = openChannel
-        if (currentChannel != null && currentChannel.isOpen && openPath == targetFile) {
-            return currentChannel
-        }
-
-        closeOpenFileLocked()
-        val raf = RandomAccessFile(targetFile, "r")
-        openPath = targetFile
-        openRaf = raf
-        openChannel = raf.channel
-        return raf.channel
+        throw lastMissing ?: IOException("Seekable piece file is unavailable")
     }
 
     private fun checkTerminalFailure() {
@@ -290,5 +310,9 @@ class SeekablePiece internal constructor(
             retainedMaterialized = null
         }
         live.close()
+    }
+
+    private companion object {
+        const val MAX_CHANNEL_RESOLVE_ATTEMPTS = 4
     }
 }
