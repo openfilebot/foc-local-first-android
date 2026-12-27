@@ -201,6 +201,11 @@ internal class LocalStore internal constructor(
         quotaUsedBytes = meta.totalBytes(),
     )
 
+    /** Visits every currently recorded piece CID without touching LRU timestamps. */
+    fun forEachCachedCid(visit: (String) -> Unit) {
+        meta.forEachCid(visit)
+    }
+
     /** Wipe every cached piece; leaves the metadata schema intact. */
     fun clear(): Unit = lock.withLock {
         meta.forEachCid { pieceCid -> fileFor(pieceCid).delete() }

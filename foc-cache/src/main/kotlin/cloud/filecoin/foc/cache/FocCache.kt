@@ -485,10 +485,32 @@ class FocCache private constructor(
         }
     }
 
-    /** Drop the piece from local cache (returns true if it was present). */
+    /**
+     * Drop [pieceCid] from local cache (returns true if it was present).
+     *
+     * When [pieceCid] is a locally cached FBL manifest, its indexed leaf pieces are also
+     * removed from the local cache (skipping any leaf piece currently referenced by an
+     * active session on another manifest) so removing a multi-part download actually frees
+     * its leaf storage rather than orphaning gigabytes until LRU eviction.
+     */
     fun remove(pieceCid: String): Boolean {
+        val leaves = inspectCachedManifest(pieceCid)?.leaves
         manifestMemo.remove(pieceCid)
-        return net.remove(pieceCid)
+        val removedManifest = net.remove(pieceCid)
+        if (leaves != null) {
+            val sharedWithOtherCachedManifests = HashSet<String>()
+            local.forEachCachedCid { otherCid ->
+                if (otherCid != pieceCid) {
+                    inspectCachedManifest(otherCid)?.leaves?.forEach { sharedWithOtherCachedManifests += it.pieceCid }
+                }
+            }
+            for (leaf in leaves) {
+                if (leaf.pieceCid != pieceCid && leaf.pieceCid !in sharedWithOtherCachedManifests) {
+                    net.remove(leaf.pieceCid)
+                }
+            }
+        }
+        return removedManifest
     }
 
     /** The quota in force — [Config.quotaBytes], or the value [Config.autoQuota] resolved to. */

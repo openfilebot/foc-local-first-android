@@ -310,4 +310,28 @@ class FocCacheFblTest {
         val firstChunk = foc.streamFbl(ref).take(1).toList()
         assertEquals(1, firstChunk.size)
     }
+
+    @Test
+    fun removeManifestRemovesLeafPiecesUnlessSharedWithAnotherCachedManifest(): Unit = runBlocking {
+        val flat = case("flat")
+        val pieces = piecesFor(flat)
+        val sharedLeafCid = flat.getValue("leaves").jsonArray[0].jsonObject
+            .getValue("piece").jsonPrimitive.content
+        val unsharedLeafCid = flat.getValue("leaves").jsonArray[1].jsonObject
+            .getValue("piece").jsonPrimitive.content
+
+        val foc = cache(FakeRetriever(pieces))
+        val flatRef = manifestRef(flat)
+        foc.fetch(flatRef)
+        assertTrue(foc.hasCompleteContent(flatRef.pieceCid))
+        assertTrue(foc.exists(sharedLeafCid))
+        assertTrue(foc.exists(unsharedLeafCid))
+
+        // Removing the manifest must clean up its leaves so multi-GB downloads don't stay orphaned.
+        assertTrue(foc.remove(flatRef.pieceCid))
+        assertFalse(foc.exists(flatRef.pieceCid))
+        assertFalse(foc.exists(sharedLeafCid))
+        assertFalse(foc.exists(unsharedLeafCid))
+        assertEquals(0L, foc.space().totalPieces)
+    }
 }
