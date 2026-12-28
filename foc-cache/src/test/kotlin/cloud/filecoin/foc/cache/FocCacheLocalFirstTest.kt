@@ -144,4 +144,30 @@ class FocCacheLocalFirstTest {
         assertTrue(msg.contains("non-2xx"))
         assertTrue(msg.contains(ref.pieceCid))
     }
+
+    @Test
+    fun `cachedPieceCids lists cached pieces and clear wipes them`() = runTest {
+        val payload = "clear-me".toByteArray()
+        val cid = PieceCidVerifier.computePieceCidV2(payload)
+        mockSpA.enqueue(
+            MockResponse().setResponseCode(200).setBody(Buffer().apply { write(payload) }),
+        )
+        val ref = PieceRef(
+            pieceCid = cid,
+            size = payload.size.toLong(),
+            providerServiceUrls = listOf(mockSpA.url("/").toString().trimEnd('/')),
+        )
+        val c = makeCache()
+        c.get(ref)
+
+        assertEquals(listOf(cid), c.cachedPieceCids())
+        assertTrue(c.exists(cid))
+
+        c.clear()
+
+        assertEquals(emptyList<String>(), c.cachedPieceCids())
+        assertTrue(!c.exists(cid))
+        assertEquals(0L, c.space().totalPieces)
+        assertEquals(0L, c.space().quotaUsedBytes)
+    }
 }

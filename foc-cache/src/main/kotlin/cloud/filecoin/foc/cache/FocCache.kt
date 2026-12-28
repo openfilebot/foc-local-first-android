@@ -513,6 +513,25 @@ class FocCache private constructor(
         return removedManifest
     }
 
+    /**
+     * Every currently cached piece CID (manifests and leaf pieces included), without
+     * touching LRU order. Pair with [remove] to evict selectively, or [clear] to wipe all.
+     */
+    fun cachedPieceCids(): List<String> {
+        val out = ArrayList<String>()
+        local.forEachCachedCid { out += it }
+        return out
+    }
+
+    /**
+     * Wipe every cached piece; leaves the metadata schema intact. In-flight transfers are
+     * not cancelled — one completing afterwards will install its piece again.
+     */
+    fun clear() {
+        manifestMemo.clear()
+        local.clear()
+    }
+
     /** The quota in force — [Config.quotaBytes], or the value [Config.autoQuota] resolved to. */
     val quotaBytes: Long get() = local.quotaBytes
 
