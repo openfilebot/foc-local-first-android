@@ -80,12 +80,12 @@ internal class NetworkTransitionTracker {
     }
 
     /** Record `onLost` for [networkKey]. */
-    fun onNetworkLost(networkKey: Any) = synchronized(lock) {
-        if (networkKey == currentNetworkKey) {
-            currentNetworkKey = null
-            currentTransportMask = 0
-            wasDisconnected = true
-        }
+    fun onNetworkLost(networkKey: Any): Boolean = synchronized(lock) {
+        if (networkKey != currentNetworkKey) return false
+        currentNetworkKey = null
+        currentTransportMask = 0
+        wasDisconnected = true
+        true
     }
 
     companion object {
@@ -117,7 +117,7 @@ internal class AndroidConnectivityMonitor private constructor(
     }
 
     companion object {
-        fun register(context: Context, onNetworkChanged: () -> Unit): AndroidConnectivityMonitor {
+        fun register(context: Context, onLanLost: () -> Unit, onNetworkChanged: () -> Unit): AndroidConnectivityMonitor {
             val appContext = context.applicationContext ?: context
             val cm = runCatching {
                 appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -147,7 +147,7 @@ internal class AndroidConnectivityMonitor private constructor(
 
                 override fun onLost(network: Network) {
                     if (!active.get()) return
-                    tracker.onNetworkLost(network)
+                    if (tracker.onNetworkLost(network)) runCatching { onLanLost() }
                 }
             }
 

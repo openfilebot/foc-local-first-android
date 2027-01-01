@@ -155,4 +155,50 @@ class RawContentReaderTest {
         }
         assertEquals(0, calls.get())
     }
+
+    @Test fun discoversOfflineVaultWithoutGatewayPort() = runBlocking {
+        org.junit.Assume.assumeTrue(System.getenv("FOC_TEST_VAULT_DISCOVERY") == "1")
+        cache.enableLoopbackDiscovery(loopback, 500)
+        cache.openRawContent(raw.copy(carPiece = null), LocalOnly).use { reader ->
+            assertArrayEquals("etic!".toByteArray(), reader.readAt(5, 5))
+            assertArrayEquals("synt".toByteArray(), reader.readAt(0, 4))
+            assertArrayEquals("synthetic!".toByteArray(), reader.readAt(0, 10))
+            cache.onNetworkChanged()
+            assertTrue(runCatching { reader.readAt(0, 2) }.exceptionOrNull() is java.io.IOException)
+        }
+        assertEquals(0, calls.get())
+    }
+
+    @Test fun networkChangeDoesNotEscalateStaleLocalFirst() = runBlocking {
+        server.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE))
+        cache.openRawContent(ref(payload), LocalFirst, endpoints).use { reader ->
+            val pending = async(Dispatchers.IO) { runCatching { reader.readAt(0, 1) } }
+            assertNotNull(server.takeRequest(3, java.util.concurrent.TimeUnit.SECONDS))
+            cache.onNetworkChanged()
+            assertTrue(kotlinx.coroutines.withTimeout(3000) { pending.await() }.exceptionOrNull() is java.io.IOException)
+            assertTrue(runCatching { reader.readAt(0, 1) }.isFailure)
+        }
+        assertEquals(0, calls.get())
+    }
+
+    @Test fun discoveryRejectsWrongIdTruncationAndUnrelatedAddresses() {
+        val query = VaultDiscovery.query(2345)
+        val reply = query.copyOf().apply { this[2] = 0x84.toByte(); this[7] = 1; this[11] = 3 }
+        val service = query.copyOfRange(12, query.size - 4)
+        val label = byteArrayOf(1, 97)
+        val instance = label + service
+        val host = label + byteArrayOf(5) + "local".toByteArray() + byteArrayOf(0)
+        fun record(name: ByteArray, type: Int, data: ByteArray) =
+            name + byteArrayOf(0, type.toByte(), 0, 1, 0, 0, 0, 8, 0, data.size.toByte()) + data
+        val txt = byteArrayOf(3) + "v=1".toByteArray() + byteArrayOf(11) + "path=/ipfs/".toByteArray() +
+            byteArrayOf(11) + "range=bytes".toByteArray()
+        val packet = reply + record(service, 12, instance) +
+            record(instance, 33, byteArrayOf(0, 0, 0, 0, 31, 16) + host) +
+            record(instance, 16, txt) + record(host, 1, loopback.address)
+        assertEquals(7952 to 8, VaultDiscovery.parse(packet, query, loopback))
+        assertNull(VaultDiscovery.parse(packet, VaultDiscovery.query(2346), loopback))
+        for (n in packet.indices) assertNull(VaultDiscovery.parse(packet.copyOf(n), query, loopback))
+        packet[packet.lastIndex] = 2
+        assertNull(VaultDiscovery.parse(packet, query, loopback))
+    }
 }

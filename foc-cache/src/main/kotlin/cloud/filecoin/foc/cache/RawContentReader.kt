@@ -50,7 +50,23 @@ class LanGateway(address: Inet4Address, port: Int, internal val timeoutMillis: L
 internal class RawNetwork {
     private fun newClient() =
         OkHttpClient.Builder().proxy(Proxy.NO_PROXY).followRedirects(false)
-            .followSslRedirects(false).retryOnConnectionFailure(false).build()
+            .followSslRedirects(false).retryOnConnectionFailure(false)
+            .apply { discovery?.let { socketFactory(it.sockets) } }.build()
+    @Volatile private var discovery: VaultDiscovery? = null
+    @Synchronized fun enable(epoch: Long, browser: VaultDiscovery) {
+        check(!closed && epoch == generation && discovery == null && active.isEmpty())
+        client?.connectionPool?.evictAll()
+        client = null
+        discovery = browser
+    }
+
+    suspend fun discover(epoch: Long): List<LanGateway> {
+        val browser = synchronized(this) {
+            if (epoch != generation || closed) throw IOException("LAN network changed")
+            discovery
+        }
+        return browser?.resolve() ?: emptyList()
+    }
     private var client: OkHttpClient? = null
     private val active = mutableMapOf<Call, RawContentReader>()
     @Volatile var generation = 0L
@@ -61,6 +77,8 @@ internal class RawNetwork {
     @Synchronized fun invalidate(closing: Boolean = false) {
         closed = closed || closing
         generation++
+        discovery?.close()
+        discovery = null
         active.keys.toList().forEach { it.cancel() }
         active.clear()
         client?.connectionPool?.evictAll()
@@ -211,20 +229,38 @@ class RawContentReader internal constructor(
             }
         }
         if (policy == RetrievalPolicy.LocalOnly || policy == RetrievalPolicy.LocalFirst) {
-            for (gateway in gateways) {
-                if (epoch != network.generation) break
+            fun checkNetwork() {
+                ensureOpen()
+                if (epoch != network.generation) throw IOException("LAN network changed")
+            }
+            suspend fun attempt(gateway: LanGateway): ByteArray? {
+                checkNetwork()
                 try {
                     val bytes = network.read(this@RawContentReader, epoch, gateway, ref, offset, count)
                     if (count.toLong() == length &&
                         !MessageDigest.getInstance("SHA-256").digest(bytes).contentEquals(digest)
                     ) throw IOException("gateway block CID mismatch")
-                    ensureOpen()
-                    return@withContext bytes
+                    checkNetwork()
+                    return bytes
                 } catch (e: IOException) {
-                    ensureOpen()
+                    checkNetwork()
                     failure = e
+                    return null
                 }
             }
+            checkNetwork()
+            for (gateway in gateways) attempt(gateway)?.let { return@withContext it }
+            val discovered = try {
+                network.discover(epoch)
+            } catch (e: IOException) {
+                checkNetwork()
+                failure = e
+                emptyList()
+            }
+            for (gateway in discovered) {
+                if (gateways.none { it.base == gateway.base }) attempt(gateway)?.let { return@withContext it }
+            }
+            checkNetwork()
         }
         if (piece == null || policy == RetrievalPolicy.LocalOnly || policy == RetrievalPolicy.DeviceOnly) {
             throw failure ?: PieceUnavailableException("no eligible source for ciphertext range")
@@ -232,6 +268,7 @@ class RawContentReader internal constructor(
         acquire.withLock {
             cached(offset, count)?.let { return@withContext it }
             currentCoroutineContext().ensureActive()
+            if (policy == RetrievalPolicy.LocalFirst && epoch != network.generation) throw IOException("LAN network changed")
             val temp = local.newTempFile()
             try {
                 remote.fetchTo(piece, temp)

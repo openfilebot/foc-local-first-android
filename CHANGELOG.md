@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.0
+
+- Discover Haven Vault on an explicitly trusted Wi-Fi or Ethernet network.
+  Bind DNS-SD queries and gateway reads to that network. Cancel stale LAN
+  reads on disconnect instead of escalating them to remote providers.
+
 ## 0.12.0
 
 - Add an opt-in raw ciphertext reader with policy-controlled device, LAN

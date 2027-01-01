@@ -65,7 +65,7 @@ class ConnectivityMonitorTest {
         // Stale capability callback from old wifi-1 is ignored
         assertFalse(tracker.onCapabilitiesChanged("wifi-1", NetworkTransitionTracker.MASK_WIFI))
         // Losing old wifi-1 after cell-2 is already default does NOT mark cell-2 disconnected
-        tracker.onNetworkLost("wifi-1")
+        assertFalse(tracker.onNetworkLost("wifi-1"))
         assertFalse(tracker.onCapabilitiesChanged("cell-2", NetworkTransitionTracker.MASK_CELLULAR))
 
         // Switch back to a new Wi-Fi network
@@ -79,7 +79,8 @@ class ConnectivityMonitorTest {
         assertFalse(tracker.onCapabilitiesChanged("wifi-home", NetworkTransitionTracker.MASK_WIFI))
 
         // Device goes offline in elevator/tunnel
-        tracker.onNetworkLost("wifi-home")
+        assertTrue(tracker.onNetworkLost("wifi-home"))
+        assertFalse(tracker.onNetworkLost("wifi-home"))
 
         // Reconnects to the exact same network ID -> MUST fire reset so offline backoffs clear!
         assertTrue(tracker.onNetworkAvailable("wifi-home"))

@@ -205,10 +205,37 @@ on directly.
 
 ## Wiring into an Android project
 
-Add the Maven Central dependency in your module's `build.gradle.kts`:
+### Trusted Vault discovery (0.13.0 source)
+
+Use the application's approved Wi-Fi or Ethernet `Network` and its assigned
+private IPv4 address. Discovery is disabled until enabled for that network:
+
+```kotlin
+cache.enableLanDiscovery(connectivityManager, trustedNetwork, localIpv4,
+    discoveryMillis = 500, gatewayTimeoutMillis = 3000)
+cache.openRawContent(content, RetrievalPolicy.LocalOnly).use { reader ->
+    val ciphertext = reader.readAt(offset, count)
+    // Authenticate complete FEE chunks before releasing plaintext.
+}
+```
+
+Only LocalOnly and LocalFirst discover after a raw device miss and any
+configured gateways. The client expects the uncompressed single-response
+DNS-SD profile from `haven-vault advertise`, not general-purpose mDNS.
+The host application must permit local network access and its trusted
+gateway's HTTP traffic. The library does not enable global cleartext.
+Default network monitoring revokes active LAN reads on loss. When using
+a non-default network or disabling monitoring, call `cache.onNetworkChanged()`
+on loss or replacement. Reauthorize the new network and reopen readers
+under the original policy. Never carry old endpoints over to another LAN.
+
+### Maven dependency
+
+For configured gateways, add the published dependency in your module's
+`build.gradle.kts`. The discovery API above requires 0.13.0 or newer:
 ```kotlin
 dependencies {
-    implementation("io.github.haven-hvn:foc-cache:0.3.1")
+    implementation("io.github.haven-hvn:foc-cache:0.12.0")
 }
 ```
 

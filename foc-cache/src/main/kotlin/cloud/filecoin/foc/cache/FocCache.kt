@@ -45,7 +45,7 @@ class FocCache private constructor(
         remote = retriever ?: RemoteStore(config),
     ) {
         if (config.autoMonitorConnectivity) {
-            connectivityMonitor = AndroidConnectivityMonitor.register(context) {
+            connectivityMonitor = AndroidConnectivityMonitor.register(context, { rawNetwork.invalidate() }) {
                 onNetworkChanged()
             }
         }
@@ -53,6 +53,33 @@ class FocCache private constructor(
 
     private val net = NetworkStore(local, remote, config)
     private val rawNetwork = RawNetwork()
+
+    /** Authorize a trusted Wi-Fi/Ethernet network, not a reusable private IP.
+     * Call onNetworkChanged on loss or replacement and explicitly reauthorize. */
+    fun enableLanDiscovery(
+        connectivity: android.net.ConnectivityManager,
+        network: android.net.Network,
+        source: java.net.Inet4Address,
+        discoveryMillis: Int,
+        gatewayTimeoutMillis: Long,
+    ) {
+        val epoch = rawNetwork.generation
+        val caps = requireNotNull(connectivity.getNetworkCapabilities(network))
+        require(caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET))
+        require(!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN))
+        require(source.isSiteLocalAddress &&
+            connectivity.getLinkProperties(network)?.linkAddresses?.any { it.address == source } == true)
+        rawNetwork.enable(epoch, VaultDiscovery(source, discoveryMillis, gatewayTimeoutMillis,
+            network.socketFactory) { socket -> network.bindSocket(socket) })
+    }
+
+    internal fun enableLoopbackDiscovery(source: java.net.Inet4Address, window: Int) {
+        require(source.isLoopbackAddress)
+        rawNetwork.enable(rawNetwork.generation, VaultDiscovery(source, window, 3000,
+            javax.net.SocketFactory.getDefault()) {})
+    }
 
     /** Logical encrypted bytes, not piece bytes. Close the reader when playback ends. */
     fun openRawContent(
