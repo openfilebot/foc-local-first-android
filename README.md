@@ -205,7 +205,7 @@ on directly.
 
 ## Wiring into an Android project
 
-### Trusted Vault discovery (0.13.0 source)
+### Trusted Vault discovery and transport (0.16.0 source)
 
 Use the application's approved Wi-Fi or Ethernet `Network` and its assigned
 private IPv4 address. Discovery is disabled until enabled for that network:
@@ -222,8 +222,25 @@ cache.openRawContent(content, RetrievalPolicy.LocalOnly).use { reader ->
 Only LocalOnly and LocalFirst discover after a raw device miss and any
 configured gateways. The client expects the uncompressed single-response
 DNS-SD profile from `haven-vault advertise`, not general-purpose mDNS.
-The host application must permit local network access and its trusted
-gateway's HTTP traffic. The library does not enable global cleartext.
+Do not enable app-wide cleartext or add a network security XML exception.
+Only the Vault raw-block reader uses direct HTTP sockets. It binds each
+connection to the approved Network, accepts numeric private IPv4 peers on the
+source subnet only, and never uses DNS, proxies, redirects or credentials.
+The CID and byte range are visible on the LAN; the payload remains encrypted.
+Public retrieval and the app's HTTPS settings are unchanged.
+
+For explicitly configured gateways without discovery, first call
+`cache.enableLanTransport(connectivityManager, trustedNetwork, localIpv4)`
+instead of `enableLanDiscovery`. Unbound private gateways no longer use the
+default network. No gateway address is needed for automatic discovery.
+
+Before enabling either mode, check `cache.needsLanPermission(context)`.
+If true, request `android.permission.ACCESS_LOCAL_NETWORK` from the app UI
+and wait for the grant. The library declares it but never prompts.
+On denial, leave LAN disabled and retain the original policy: LocalOnly
+must not fall back to public sources. See the
+[Android local network permission guide](https://developer.android.com/privacy-and-security/local-network-permission).
+
 Default network monitoring revokes active LAN reads on loss. When using
 a non-default network or disabling monitoring, call `cache.onNetworkChanged()`
 on loss or replacement. Reauthorize the new network and reopen readers

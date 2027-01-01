@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.0
+
+- Bind Vault ciphertext HTTP to the approved Wi-Fi or Ethernet network
+  without enabling application-wide cleartext. Configured gateways now
+  require enableLanTransport or enableLanDiscovery and an on-link address.
+- Declare Android 17 local network permission and expose needsLanPermission
+  for apps targeting API 37 or higher. The app owns the runtime request.
+
 ## 0.15.0
 
 - Add authenticated FEE playback for raw and multipart ciphertext. Apply

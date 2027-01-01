@@ -310,6 +310,30 @@ class RawContentReaderTest {
         assertFalse(cache.exists(piece.pieceCid))
     }
 
+    @Test fun onlyPrivateOnLinkPeersQualify() {
+        fun ip(s: String) = java.net.InetAddress.getByName(s) as java.net.Inet4Address
+        val source = ip("192.168.2.10")
+        assertTrue(VaultHttp.onLink(source, 23, ip("192.168.3.20")))
+        assertFalse(VaultHttp.onLink(source, 24, ip("192.168.3.20")))
+        assertFalse(VaultHttp.onLink(source, 0, ip("192.168.2.20")))
+        assertFalse(VaultHttp.onLink(source, 1, ip("203.0.113.1")))
+        assertFalse(VaultHttp.onLink(source, 24, loopback))
+    }
+
+    @Test fun rejectsAmbiguousAndOversizedResponses() {
+        fun parse(headers: String, body: String) = VaultHttp.response(
+            okio.Buffer().writeUtf8("HTTP/1.0 206 Partial Content\r\nContent-Range: bytes 0-1/10\r\n$headers\r\n$body"),
+            0, 2, 10)
+        assertArrayEquals("sy".toByteArray(), parse("", "sy"))
+        for (header in listOf("Transfer-Encoding: chunked", "Content-Length: 2\r\nContent-Length: 2",
+            "Content-Encoding: gzip", "Content-Type: text/html", "X: " + "a".repeat(32768),
+            "Content-Range: bytes 0-1/10", "Content-Length : 2")) {
+            assertTrue(runCatching { parse("$header\r\n", "sy") }.exceptionOrNull() is java.io.IOException)
+        }
+        assertTrue(runCatching { parse("", "syn") }.isFailure)
+        assertTrue(runCatching { parse("", "s") }.isFailure)
+    }
+
     @Test fun invalidResponsesNeverInstall() = runBlocking {
         server.enqueue(response("1-2/10", "sy"))
         server.enqueue(response("0-1/11", "sy"))
@@ -359,6 +383,28 @@ class RawContentReaderTest {
             assertTrue(runCatching { reader.readAt(0, 1) }.isFailure)
         }
         assertEquals(1, calls.get())
+    }
+
+    @Test fun noUnboundSocketInProductionMode() = runBlocking {
+        FocCache.forJvmTest(cache.config, allowLoopback = false).use { unbound ->
+            unbound.openRawContent(raw, LocalOnly, endpoints).use { reader ->
+                val error = runCatching { reader.readAt(0, 2) }.exceptionOrNull()
+                assertEquals("no authorized Vault network", error?.message)
+            }
+        }
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun coroutineCancellationClosesPendingSocket() = runBlocking {
+        server.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE))
+        cache.openRawContent(raw, LocalOnly, listOf(LanGateway(loopback, server.port, 30000))).use { reader ->
+            val read = async(Dispatchers.IO) { reader.readAt(2, 4) }
+            assertNotNull(server.takeRequest(3, java.util.concurrent.TimeUnit.SECONDS))
+            read.cancel()
+            kotlinx.coroutines.withTimeout(3000) { read.join() }
+            assertTrue(read.isCancelled)
+        }
+        assertEquals(0, calls.get())
     }
 
     @Test fun networkChangeCancelsPendingLanRead() = runBlocking {

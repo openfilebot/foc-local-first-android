@@ -8,11 +8,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import okhttp3.Call
-import okhttp3.Callback
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
+import java.net.Socket
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -21,9 +17,6 @@ import java.io.RandomAccessFile
 import java.net.Inet4Address
 import java.net.Proxy
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 enum class RetrievalPolicy { DeviceOnly, LocalOnly, LocalFirst, RemoteOnly }
 
@@ -39,7 +32,7 @@ data class RawContentRef(val encryptedRootCid: String, val logicalSize: Long, va
 }
 
 /** Caller-selected numeric endpoint. No hostname resolution or system proxy. */
-class LanGateway(address: Inet4Address, port: Int, internal val timeoutMillis: Long) {
+class LanGateway(internal val address: Inet4Address, internal val port: Int, internal val timeoutMillis: Long) {
     init {
         require(address.isSiteLocalAddress || address.isLoopbackAddress)
         require(port in 1..65535 && timeoutMillis in 1..Int.MAX_VALUE.toLong())
@@ -47,16 +40,12 @@ class LanGateway(address: Inet4Address, port: Int, internal val timeoutMillis: L
     internal val base = "http://${address.hostAddress}:$port"
 }
 
-internal class RawNetwork {
-    private fun newClient() =
-        OkHttpClient.Builder().proxy(Proxy.NO_PROXY).followRedirects(false)
-            .followSslRedirects(false).retryOnConnectionFailure(false)
-            .apply { discovery?.let { socketFactory(it.sockets) } }.build()
-    @Volatile private var discovery: VaultDiscovery? = null
-    @Synchronized fun enable(epoch: Long, browser: VaultDiscovery) {
-        check(!closed && epoch == generation && discovery == null && active.isEmpty())
-        client?.connectionPool?.evictAll()
-        client = null
+internal class RawNetwork(private val allowLoopback: Boolean = false) {
+    private var discovery: VaultDiscovery? = null
+    private var binding: ((Socket, Inet4Address) -> Unit)? = null
+    @Synchronized fun enable(epoch: Long, browser: VaultDiscovery?, bind: (Socket, Inet4Address) -> Unit) {
+        check(!closed && epoch == generation && binding == null && active.isEmpty())
+        binding = bind
         discovery = browser
     }
 
@@ -67,8 +56,7 @@ internal class RawNetwork {
         }
         return browser?.resolve() ?: emptyList()
     }
-    private var client: OkHttpClient? = null
-    private val active = mutableMapOf<Call, RawContentReader>()
+    private val active = mutableMapOf<Socket, RawContentReader>()
     @Volatile var generation = 0L
         private set
     @Volatile var closed = false
@@ -79,67 +67,33 @@ internal class RawNetwork {
         generation++
         discovery?.close()
         discovery = null
-        active.keys.toList().forEach { it.cancel() }
+        active.keys.toList().forEach { it.close() }
         active.clear()
-        client?.connectionPool?.evictAll()
-        client = null
+        binding = null
     }
 
     @Synchronized fun cancel(reader: RawContentReader) {
-        active.filterValues { it === reader }.keys.forEach { it.cancel() }
+        active.filterValues { it === reader }.keys.forEach { it.close() }
     }
 
-    @Synchronized private fun finish(call: Call) { active.remove(call) }
-
     suspend fun read(reader: RawContentReader, epoch: Long, gateway: LanGateway, ref: RawContentRef, start: Long, n: Int): ByteArray {
-        val last = start + n - 1
-        val request = Request.Builder().url("${gateway.base}/ipfs/${ref.encryptedRootCid}?format=raw")
-            .header("Range", "bytes=$start-$last").header("Accept-Encoding", "identity")
-            .header("Accept", "application/vnd.ipld.raw").build()
+        // readAt already runs on Dispatchers.IO. Closing the socket interrupts blocking I/O.
         return suspendCancellableCoroutine { cont ->
-            val call = synchronized(this) {
-                if (closed || reader.closed || epoch != generation) {
-                    cont.resumeWithException(IOException("LAN network changed"))
-                    return@suspendCancellableCoroutine
-                }
-                val transport = client ?: newClient().also { client = it }
-                transport.newCall(request).also { active[it] = reader }
-            }
-            call.timeout().timeout(gateway.timeoutMillis, TimeUnit.MILLISECONDS)
-            cont.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    finish(call)
-                    cont.resumeWithException(e)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
+            cont.resumeWith(runCatching {
+                Socket(Proxy.NO_PROXY).use { socket ->
+                    val bind = synchronized(this) {
+                        if (closed || reader.closed || epoch != generation) throw IOException("LAN network changed")
+                        active[socket] = reader
+                        binding
+                    }
                     try {
-                        val bytes = response.use { r ->
-                            val ranges = r.headers("Content-Range")
-                            val valid = when (r.code) {
-                                206 -> ranges.singleOrNull().equals("bytes $start-$last/${ref.logicalSize}", true)
-                                200 -> start == 0L && n.toLong() == ref.logicalSize && ranges.isEmpty()
-                                else -> false
-                            }
-                            val body = r.body ?: throw IOException("missing gateway body")
-                            if (!valid || r.headers("Content-Encoding").any { !it.equals("identity", true) } ||
-                                r.headers("Content-Type").any {
-                                    it.substringBefore(';').trim().lowercase() !in
-                                        setOf("application/octet-stream", "application/vnd.ipld.raw")
-                                } || body.contentLength().let { it != -1L && it != n.toLong() }
-                            ) throw IOException("invalid LAN range response: HTTP ${r.code}")
-                            val input = body.source()
-                            val result = input.readByteArray(n.toLong())
-                            if (!input.exhausted()) throw IOException("oversized LAN range")
-                            result
-                        }
-                        if (epoch != generation) throw IOException("LAN network changed")
-                        cont.resume(bytes)
-                    } catch (e: IOException) {
-                        cont.resumeWithException(e)
+                        cont.invokeOnCancellation { socket.close() }
+                        if (bind != null) bind(socket, gateway.address)
+                        else if (!allowLoopback || !gateway.address.isLoopbackAddress)
+                            throw IOException("no authorized Vault network")
+                        VaultHttp.read(socket, gateway, ref, start, n)
                     } finally {
-                        finish(call)
+                        synchronized(this) { active.remove(socket) }
                     }
                 }
             })

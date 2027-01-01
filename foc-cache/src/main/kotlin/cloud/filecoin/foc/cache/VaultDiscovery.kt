@@ -13,7 +13,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
-import javax.net.SocketFactory
 
 /** The single-question legacy unicast profile emitted by haven-vault advertise.
  * Never pass service names or advertised hosts to the system resolver. */
@@ -21,7 +20,6 @@ internal class VaultDiscovery(
     private val source: Inet4Address,
     private val windowMillis: Int,
     private val timeoutMillis: Long,
-    val sockets: SocketFactory,
     private val bind: (DatagramSocket) -> Unit,
 ) {
     init {

@@ -31,6 +31,7 @@ class FocCache private constructor(
     val config: Config,
     private val local: LocalStore,
     private val remote: Retriever,
+    private val rawNetwork: RawNetwork = RawNetwork(),
 ) : Closeable {
 
     private var connectivityMonitor: AutoCloseable? = null
@@ -44,6 +45,8 @@ class FocCache private constructor(
         local = LocalStore(context, config),
         remote = retriever ?: RemoteStore(config),
     ) {
+        val app = context.applicationContext
+        lanAllowed = { !needsLanPermission(app) }
         if (config.autoMonitorConnectivity) {
             connectivityMonitor = AndroidConnectivityMonitor.register(context, { rawNetwork.invalidate() }) {
                 onNetworkChanged()
@@ -52,7 +55,52 @@ class FocCache private constructor(
     }
 
     private val net = NetworkStore(local, remote, config)
-    private val rawNetwork = RawNetwork()
+    private var lanAllowed: () -> Boolean = { true }
+
+    /** The application owns the permission prompt, not the cache or the Vault. */
+    fun needsLanPermission(context: Context): Boolean =
+        android.os.Build.VERSION.SDK_INT >= 37 && context.applicationInfo.targetSdkVersion >= 37 &&
+            context.checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun eligibleLink(
+        connectivity: android.net.ConnectivityManager,
+        network: android.net.Network,
+        source: java.net.Inet4Address,
+    ): Int {
+        if (!lanAllowed()) throw SecurityException("ACCESS_LOCAL_NETWORK required for Vault")
+        val caps = connectivity.getNetworkCapabilities(network) ?: throw java.io.IOException("lost LAN")
+        if ((!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) ||
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ||
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+        ) throw java.io.IOException("ineligible Vault network")
+        return connectivity.getLinkProperties(network)?.linkAddresses?.firstOrNull {
+            source.isSiteLocalAddress && it.address == source && it.prefixLength in 1..32
+        }?.prefixLength ?: throw java.io.IOException("missing LAN source address")
+    }
+
+    /** Select a network for configured gateways without starting DNS-SD. */
+    fun enableLanTransport(
+        connectivity: android.net.ConnectivityManager,
+        network: android.net.Network,
+        source: java.net.Inet4Address,
+    ) = bindVaultNetwork(connectivity, network, source, null)
+
+    private fun bindVaultNetwork(
+        connectivity: android.net.ConnectivityManager,
+        network: android.net.Network,
+        source: java.net.Inet4Address,
+        discovery: VaultDiscovery?,
+    ) {
+        val epoch = rawNetwork.generation
+        eligibleLink(connectivity, network, source)
+        rawNetwork.enable(epoch, discovery) { socket, peer ->
+            val prefix = eligibleLink(connectivity, network, source)
+            if (!VaultHttp.onLink(source, prefix, peer)) throw java.io.IOException("off-link Vault")
+            network.bindSocket(socket)
+        }
+    }
 
     /** Authorize a trusted Wi-Fi/Ethernet network, not a reusable private IP.
      * Call onNetworkChanged on loss or replacement and explicitly reauthorize. */
@@ -63,22 +111,17 @@ class FocCache private constructor(
         discoveryMillis: Int,
         gatewayTimeoutMillis: Long,
     ) {
-        val epoch = rawNetwork.generation
-        val caps = requireNotNull(connectivity.getNetworkCapabilities(network))
-        require(caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET))
-        require(!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) &&
-            !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN))
-        require(source.isSiteLocalAddress &&
-            connectivity.getLinkProperties(network)?.linkAddresses?.any { it.address == source } == true)
-        rawNetwork.enable(epoch, VaultDiscovery(source, discoveryMillis, gatewayTimeoutMillis,
-            network.socketFactory) { socket -> network.bindSocket(socket) })
+        bindVaultNetwork(connectivity, network, source, VaultDiscovery(source, discoveryMillis, gatewayTimeoutMillis) {
+            eligibleLink(connectivity, network, source)
+            network.bindSocket(it)
+        })
     }
 
     internal fun enableLoopbackDiscovery(source: java.net.Inet4Address, window: Int) {
         require(source.isLoopbackAddress)
-        rawNetwork.enable(rawNetwork.generation, VaultDiscovery(source, window, 3000,
-            javax.net.SocketFactory.getDefault()) {})
+        rawNetwork.enable(rawNetwork.generation, VaultDiscovery(source, window, 3000) {}) { _, peer ->
+            require(peer.isLoopbackAddress)
+        }
     }
 
     /** Logical encrypted bytes, not piece bytes. Close the reader when playback ends. */
@@ -793,10 +836,11 @@ class FocCache private constructor(
          * Host-JVM test factory backed by [InMemoryPieceMetaStore] so [FocCache] orchestration
          * can be tested without an Android SQLite runtime.
          */
-        fun forJvmTest(config: Config, retriever: Retriever? = null): FocCache = FocCache(
+        fun forJvmTest(config: Config, retriever: Retriever? = null, allowLoopback: Boolean = true): FocCache = FocCache(
             config = config,
             local = LocalStore(config, InMemoryPieceMetaStore()),
             remote = retriever ?: RemoteStore(config),
+            rawNetwork = RawNetwork(allowLoopback),
         )
     }
 }
