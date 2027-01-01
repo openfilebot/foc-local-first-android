@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.17.0
+
+- Recover a selected raw CAR or wrapped manifest on a fresh device using only
+  its PieceCIDv2. Verify both the ciphertext root and original piece before
+  installation. Requires Vault 0.3 discovery and an eligible network.
+
 ## 0.16.0
 
 - Bind Vault ciphertext HTTP to the approved Wi-Fi or Ethernet network

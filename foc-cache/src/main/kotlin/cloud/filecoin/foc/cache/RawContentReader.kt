@@ -57,6 +57,10 @@ internal class RawNetwork(private val allowLoopback: Boolean = false) {
         return browser?.resolve() ?: emptyList()
     }
     private val active = mutableMapOf<Socket, RawContentReader>()
+    @Synchronized fun browser(epoch: Long): VaultDiscovery? {
+        if (closed || epoch != generation) throw IOException("LAN network changed")
+        return discovery
+    }
     @Volatile var generation = 0L
         private set
     @Volatile var closed = false

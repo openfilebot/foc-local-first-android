@@ -111,18 +111,25 @@ class FocCache private constructor(
         discoveryMillis: Int,
         gatewayTimeoutMillis: Long,
     ) {
-        bindVaultNetwork(connectivity, network, source, VaultDiscovery(source, discoveryMillis, gatewayTimeoutMillis) {
-            eligibleLink(connectivity, network, source)
-            network.bindSocket(it)
+        bindVaultNetwork(connectivity, network, source, VaultDiscovery(source, discoveryMillis, gatewayTimeoutMillis) { socket, peer ->
+            val prefix = eligibleLink(connectivity, network, source)
+            if (peer != null && !VaultHttp.onLink(source, prefix, peer)) throw java.io.IOException("off-link Vault")
+            network.bindSocket(socket)
         })
     }
 
     internal fun enableLoopbackDiscovery(source: java.net.Inet4Address, window: Int) {
         require(source.isLoopbackAddress)
-        rawNetwork.enable(rawNetwork.generation, VaultDiscovery(source, window, 3000) {}) { _, peer ->
+        rawNetwork.enable(rawNetwork.generation, VaultDiscovery(source, window, 3000) { _, peer ->
+            require(peer == null || peer.isLoopbackAddress)
+        }) { _, peer ->
             require(peer.isLoopbackAddress)
         }
     }
+
+    /** First-use recovery from a discovered Vault. No public fallback or unverified installation. */
+    suspend fun recoverVaultPiece(piece: PieceRef, policy: RetrievalPolicy): File? =
+        withContext(Dispatchers.IO) { recoverFromVault(piece, policy, rawNetwork, local) }
 
     /** Logical encrypted bytes, not piece bytes. Close the reader when playback ends. */
     fun openRawContent(

@@ -158,6 +158,12 @@ internal class LocalStore internal constructor(
         }
     }
 
+    /** Don't replace a copy concurrently installed while LAN recovery was in flight. */
+    internal fun installRecovered(pieceCid: String, source: File): File? = lock.withLock {
+        if (hasBlock(pieceCid)) return null
+        install(pieceCid, source)
+    }
+
     /**
      * Moves [source] (from [newTempFile]) into place under [pieceCid], evicting older entries as
      * needed. On [QuotaExceededException] nothing is evicted and [source] is left where it is.

@@ -420,6 +420,56 @@ class RawContentReaderTest {
         assertEquals(0, calls.get())
     }
 
+    @Test fun locatorIsBoundToExactQuestionAndCanonicalSingleFrame() {
+        val content = providerRef(sealedBytes)
+        val expected = requireNotNull(content.carPiece)
+        val q = VaultDiscovery.locatorQuery(1425, expected.pieceCid)
+        val value = "raw1=${content.encryptedRootCid}:${content.logicalSize}".toByteArray()
+        val answer = q.copyOf().apply { this[2] = 0x84.toByte(); this[7] = 1 } +
+            q.copyOfRange(12, q.size) + byteArrayOf(0,0,0,0,0,(value.size+1).toByte(),value.size.toByte()) + value
+        assertEquals(content, VaultDiscovery.locatorReply(answer, q, expected))
+        for (n in answer.indices) assertNull(VaultDiscovery.locatorReply(answer.copyOf(n), q, expected))
+        assertNull(VaultDiscovery.locatorReply(answer + 0.toByte(), q, expected))
+        assertNull(VaultDiscovery.locatorReply(answer, VaultDiscovery.locatorQuery(1426, expected.pieceCid), expected))
+        assertNull(VaultDiscovery.locatorReply(answer, VaultDiscovery.locatorQuery(1425, piece.pieceCid), piece))
+        val cid = FblCids.decode(content.encryptedRootCid)
+        assertArrayEquals(providerPieces[expected.pieceCid], vaultPrefix(cid, content.logicalSize) + sealedBytes)
+    }
+
+    @Test fun freshPieceOnlyClientRecoversFromOfflineVault() = runBlocking {
+        // Opt in only with a dedicated disposable loopback Vault controlled by this test run.
+        val folder = System.getenv("FOC_TEST_EMPTY_VAULT")
+        org.junit.Assume.assumeNotNull(folder)
+        val vault = java.io.File(requireNotNull(folder))
+        require(vault.resolve("synthetic-test-only").isFile)
+        val content = providerRef(sealedBytes)
+        val expected = requireNotNull(content.carPiece).copy(size = 0)
+        val file = vault.resolve(expected.pieceCid)
+        check(file.createNewFile())
+        file.writeBytes(providerPieces.getValue(expected.pieceCid))
+        fun command(vararg args: String) {
+            val proc = ProcessBuilder("haven-vault", *args).redirectErrorStream(true).start()
+            val report = proc.inputStream.bufferedReader().use { it.readText() }
+            assertEquals(report, 0, proc.waitFor())
+        }
+        command("select", vault.path, "synthetic", content.encryptedRootCid, expected.pieceCid)
+        command("live-cache", vault.path, "synthetic")
+        check(file.delete())
+        providerPieces.clear()
+        cache.enableLoopbackDiscovery(loopback, 500)
+        assertNull(cache.recoverVaultPiece(expected, DeviceOnly))
+        assertNull(cache.recoverVaultPiece(expected, RemoteOnly))
+        assertFalse(cache.exists(expected.pieceCid))
+        val installed = requireNotNull(cache.recoverVaultPiece(expected, LocalOnly))
+        assertEquals(expected.pieceCid, PieceCidVerifier.computePieceCidV2(installed.readBytes()))
+        assertTrue(cache.exists(expected.pieceCid))
+        cache.onNetworkChanged()
+        cache.openFeePlayback(content.copy(carPiece = expected), feeKey, DeviceOnly).use {
+            assertArrayEquals(plain.copyOfRange(4090, 4110), it.readAt(4090, 20))
+        }
+        assertEquals(0, calls.get())
+    }
+
     @Test fun offlineKuboRawRanges() = runBlocking {
         // Opt in only with a disposable loopback gateway seeded with "synthetic!".
         val port = System.getenv("FOC_TEST_KUBO_PORT")?.toInt()

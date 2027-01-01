@@ -243,7 +243,7 @@ object FblCids {
         false
     }
 
-    private fun base32Encode(data: ByteArray): String {
+    internal fun base32Encode(data: ByteArray): String {
         val sb = StringBuilder((data.size * 8 + 4) / 5)
         var buffer = 0
         var bits = 0

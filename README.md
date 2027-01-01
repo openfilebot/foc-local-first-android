@@ -205,6 +205,26 @@ on directly.
 
 ## Wiring into an Android project
 
+### First use with only a PieceCID (0.17.0)
+
+When encrypted playback has no local CAR or remembered root, call
+`cache.recoverVaultPiece(piece, policy)` after enabling discovery. It performs
+no public fetch and returns a file only for a new verified installation. It
+does nothing for DeviceOnly and RemoteOnly. A miss is not proof of absence.
+Never widen LocalOnly after a miss. Recheck local state if another reader
+may have installed the piece.
+
+Vault 0.3 answers an exact unicast lookup for the hashed PieceCID. The hint
+is not trusted. The client streams the whole raw block into a temporary
+canonical CAR, checks SHA-256 and PieceCIDv2, then installs it under quota.
+This first read therefore needs room for one piece. For wrapped multipart
+media it recovers the manifest piece, not every leaf. Subsequent playback
+can use the existing range readers and FEE verification. No catalog change,
+public lookup or new credential is needed.
+
+Run `bash scripts/test-vault-recovery.sh` with the Vault and Kubo binaries
+on PATH for a disposable offline loopback test.
+
 ### Trusted Vault discovery and transport (0.16.0 source)
 
 Use the application's approved Wi-Fi or Ethernet `Network` and its assigned

@@ -20,7 +20,7 @@ internal class VaultDiscovery(
     private val source: Inet4Address,
     private val windowMillis: Int,
     private val timeoutMillis: Long,
-    private val bind: (DatagramSocket) -> Unit,
+    private val bind: (DatagramSocket, Inet4Address?) -> Unit,
 ) {
     init {
         require(source.isSiteLocalAddress || source.isLoopbackAddress)
@@ -51,7 +51,7 @@ internal class VaultDiscovery(
                 active = socket
             }
             try {
-                bind(socket)
+                bind(socket, null)
                 socket.bind(InetSocketAddress(source, 0))
                 val target = if (source.isLoopbackAddress) source else
                     InetAddress.getByAddress(byteArrayOf(224.toByte(), 0, 0, 251.toByte()))
@@ -86,7 +86,56 @@ internal class VaultDiscovery(
         cached
     }
 
+    /** Exact unicast question only. The reply is a hint, not a trusted CID binding. */
+    suspend fun lookup(peer: Inet4Address, piece: PieceRef): RawContentRef? = mutex.withLock {
+        DatagramSocket(null).use { socket ->
+            synchronized(this) {
+                if (closed) throw IOException("stale Vault discovery")
+                active = socket
+            }
+            try {
+                bind(socket, peer)
+                socket.bind(InetSocketAddress(source, 0))
+                socket.connect(peer, 5353)
+                val q = locatorQuery(socket.localPort, piece.pieceCid)
+                currentCoroutineContext().ensureActive()
+                socket.send(DatagramPacket(q, q.size, peer, 5353))
+                val start = System.nanoTime()
+                val buf = ByteArray(513)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val left = windowMillis - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+                    if (left <= 0) break
+                    socket.soTimeout = minOf(left, 100L).toInt()
+                    val packet = DatagramPacket(buf, buf.size)
+                    try { socket.receive(packet) } catch (_: SocketTimeoutException) { continue }
+                    locatorReply(buf.copyOf(packet.length), q, piece)?.let { return@withLock it }
+                }
+                null
+            } finally {
+                synchronized(this) { active = null }
+            }
+        }
+    }
+
     companion object {
+        internal fun locatorQuery(id: Int, piece: String): ByteArray {
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(piece.toByteArray())
+            return query(id).copyOf(12) + 52.toByte() + FblCids.base32Encode(digest).toByteArray() +
+                service + byteArrayOf(0,16,0,1)
+        }
+
+        internal fun locatorReply(packet: ByteArray, question: ByteArray, piece: PieceRef): RawContentRef? {
+            val prefix = question.copyOf().apply { this[2] = 0x84.toByte(); this[7] = 1 } +
+                question.copyOfRange(12, question.size) + byteArrayOf(0,0,0,0,0)
+            val len = packet.size - prefix.size - 2
+            if (len !in 66..84 || !packet.copyOf(prefix.size).contentEquals(prefix) ||
+                packet[prefix.size].toInt() != len + 1 || packet[prefix.size + 1].toInt() != len) return null
+            val txt = String(packet, prefix.size + 2, len, Charsets.US_ASCII)
+            if (!txt.matches(Regex("raw1=b[a-z2-7]{58}:[1-9][0-9]{0,18}"))) return null
+            val size = txt.substringAfter(':').toLongOrNull() ?: return null
+            return runCatching { RawContentRef(txt.substring(5,64), size, piece) }.getOrNull()
+        }
         private val service = byteArrayOf(11) + "_haven-ipfs".toByteArray() +
             byteArrayOf(4) + "_tcp".toByteArray() + byteArrayOf(5) + "local".toByteArray() + byteArrayOf(0)
         internal fun query(id: Int) = byteArrayOf((id ushr 8).toByte(), id.toByte(), 0,0,0,1,0,0,0,0,0,0) +
