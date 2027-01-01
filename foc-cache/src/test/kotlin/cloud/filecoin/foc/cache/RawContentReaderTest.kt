@@ -29,12 +29,13 @@ class RawContentReaderTest {
         bytes.size.toLong(), piece,
     )
     private val calls = AtomicInteger()
+    private val providerPieces = mutableMapOf<String, ByteArray>()
     private val cache = FocCache.forJvmTest(
         Config(cacheDir = dir, quotaBytes = 1L shl 20, enableProviderLookup = false),
         object : Retriever {
             override suspend fun fetch(ref: PieceRef): ByteArray {
                 calls.incrementAndGet()
-                return car
+                return providerPieces[ref.pieceCid] ?: car
             }
         },
     )
@@ -49,6 +50,93 @@ class RawContentReaderTest {
         cache.close()
         server.shutdown()
         dir.deleteRecursively()
+    }
+
+    private val flat = FblManifestFixture.case("flat")
+    private val root = flat.getValue("rootCid").jsonPrimitive.content
+    private val manifest = FblManifestFixture.hex(flat.getValue("manifestCarHex").jsonPrimitive.content)
+    private val manifestRef = ref(manifest).copy(carPiece = PieceRef(
+        flat.getValue("manifestPieceCid").jsonPrimitive.content,
+        FblManifestFixture.hex(flat.getValue("manifestPieceHex").jsonPrimitive.content).size.toLong(),
+        emptyList(),
+    ))
+    private fun serve(bytes: ByteArray) = server.enqueue(MockResponse().setBody(okio.Buffer().write(bytes)))
+
+    @Test fun scopedMultipartSeekAndPrefetchStayOnLan() = runBlocking {
+        serve(manifest)
+        val file = FblManifestFixture.hex(flat.getValue("fileHex").jsonPrimitive.content)
+        serve(file.copyOfRange(0, 6))
+        serve(file.copyOfRange(6, 10))
+        serve(file.copyOfRange(10, 16))
+        cache.openFblSession(root, manifestRef, LocalOnly, endpoints, prefetchInBackground = true).use {
+            assertArrayEquals(file.copyOfRange(4, 9), it.readAt(4, 5))
+            repeat(4) { assertNotNull(server.takeRequest(3, java.util.concurrent.TimeUnit.SECONDS)) }
+            assertArrayEquals(file, it.readAt(0, file.size))
+            assertFalse(cache.exists(it.manifestPieceCid))
+            assertTrue(it.leafPieceCids.none { cid -> cache.exists(cid) })
+            cache.onNetworkChanged()
+            assertTrue(runCatching { it.readAt(0, 1) }.isFailure)
+        }
+        assertEquals(4, server.requestCount)
+        assertEquals(0, calls.get())
+    }
+
+    // The legacy fixture has placeholder piece IDs. Repack the same DAG with
+    // real PieceCIDv2 commitments so the provider path verifies every CAR.
+    private fun fixtureCar(root: ByteArray, vararg blocks: Pair<ByteArray, ByteArray>): ByteArray {
+        val out = okio.Buffer()
+        out.write(FblManifestFixture.hex("3aa265726f6f747381d82a582500")).write(root)
+        out.write(FblManifestFixture.hex("6776657273696f6e01"))
+        for ((cid, bytes) in blocks) {
+            var n = cid.size + bytes.size
+            while (n >= 128) {
+                out.writeByte((n and 127) or 128)
+                n = n ushr 7
+            }
+            out.writeByte(n).write(cid).write(bytes)
+        }
+        return out.readByteArray()
+    }
+
+    @Test fun remoteMultipartBypassesLocalAndSessionCaches() = runBlocking {
+        val dag = CarV1.parse(manifest)
+        val index = okio.Buffer().writeByte(0xa1).writeByte(0x75).writeUtf8(FblManifest.INDEX_MARKER).writeByte(0x83)
+        for (entry in flat.getValue("leaves").jsonArray) {
+            val bytes = FblManifestFixture.hex(entry.jsonObject.getValue("pieceBytesHex").jsonPrimitive.content)
+            val id = PieceCidVerifier.computePieceCidV2(bytes)
+            providerPieces[id] = bytes
+            index.writeByte(0x78).writeByte(id.length).writeUtf8(id)
+        }
+        val data = index.readByteArray()
+        val indexCid = byteArrayOf(1, 0x71, 0x12, 32) + MessageDigest.getInstance("SHA-256").digest(data)
+        val inner = fixtureCar(dag.root, dag.root to requireNotNull(dag.block(dag.root)), indexCid to data)
+        val rawCid = FblCids.decode(ref(inner).encryptedRootCid)
+        val outer = fixtureCar(rawCid, rawCid to inner)
+        val outerPiece = PieceRef(PieceCidVerifier.computePieceCidV2(outer), outer.size.toLong(), emptyList())
+        providerPieces[outerPiece.pieceCid] = outer
+        cache.get(outerPiece)
+        cache.get(piece)
+        calls.set(0)
+        cache.openFblSession(root, ref(inner).copy(carPiece = outerPiece), RemoteOnly, endpoints,
+            prefetchInBackground = true).use { session ->
+            repeat(2) { assertArrayEquals(payload, session.readAt(0, payload.size)) }
+        }
+        assertEquals(3, calls.get())
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun scopedMultipartRejectsCorruptionAndNetworkChange() = runBlocking {
+        serve(manifest)
+        serve(ByteArray(payload.size))
+        server.enqueue(MockResponse().setResponseCode(404))
+        cache.openFblSession(root, manifestRef, LocalOnly, endpoints).use {
+            assertTrue(runCatching { it.readAt(0, 1) }.isFailure)
+            assertTrue(runCatching { it.readAt(0, 1) }.isFailure)
+            cache.onNetworkChanged()
+            assertTrue(runCatching { it.readAt(0, 1) }.isFailure)
+        }
+        assertEquals(3, server.requestCount)
+        assertEquals(0, calls.get())
     }
 
     @Test fun deviceOnlyAndLocalOnlyCannotCallProvider() = runBlocking {

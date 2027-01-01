@@ -229,13 +229,30 @@ a non-default network or disabling monitoring, call `cache.onNetworkChanged()`
 on loss or replacement. Reauthorize the new network and reopen readers
 under the original policy. Never carry old endpoints over to another LAN.
 
+### Policy-bound multipart playback (0.14.0 source)
+
+Pass the trusted inner FBL root and a `RawContentRef` for the manifest CAR
+payload, including its outer piece metadata. The same policy applies to the
+manifest, full verified leaves, and optional one-leaf lookahead. Run blocking
+reads on a worker thread and reopen the session after a network change.
+
+```kotlin
+cache.openFblSession(rootCid, manifestContent, RetrievalPolicy.LocalOnly,
+    gateways, prefetchInBackground = true).use { session ->
+    val ciphertext = session.readAt(offset, count)
+}
+```
+
+LAN bytes remain transient, so this overload does not signal installation
+completion. `RemoteOnly` disables lookahead and leaf retention.
+
 ### Maven dependency
 
 For configured gateways, add the published dependency in your module's
 `build.gradle.kts`. The discovery API above requires 0.13.0 or newer:
 ```kotlin
 dependencies {
-    implementation("io.github.haven-hvn:foc-cache:0.12.0")
+    implementation("io.github.haven-hvn:foc-cache:0.13.0")
 }
 ```
 

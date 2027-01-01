@@ -63,6 +63,9 @@ class FblSession internal constructor(
     private val net: NetworkStore,
     pinInLocalStore: Boolean = true,
     prefetchInBackground: Boolean = true,
+    private val rawLeaf: (suspend (FblLeaf, PieceRef) -> ByteArray)? = null,
+    private val retainLeaves: Boolean = true,
+    private val validateScope: (() -> Unit)? = null,
 ) : Closeable {
 
     private val rootBytes: ByteArray = rootCid.copyOf()
@@ -98,7 +101,7 @@ class FblSession internal constructor(
     }
 
     private val sessionScope: CoroutineScope? =
-        if (pinInLocalStore || prefetchInBackground) {
+        if (pinInLocalStore || prefetchInBackground || rawLeaf != null) {
             CoroutineScope(SupervisorJob() + Dispatchers.IO)
         } else {
             null
@@ -121,6 +124,7 @@ class FblSession internal constructor(
     }
 
     private var prefetchJob: Job? = null
+    private val lookAhead = rawLeaf != null && prefetchInBackground
 
     /** Underlying verified [FblReader] backed by this session's MRU leaf cache and [FocCache]. */
     val reader: FblReader = FblReader(rootBytes) { cid ->
@@ -133,7 +137,7 @@ class FblSession internal constructor(
 
     init {
         checkAndNotifyCompletion()
-        if (prefetchInBackground && !completionFired.get() && sessionScope != null) {
+        if (rawLeaf == null && prefetchInBackground && !completionFired.get() && sessionScope != null) {
             prefetchJob = sessionScope.launch {
                 runBackgroundPrefetch()
             }
@@ -159,7 +163,23 @@ class FblSession internal constructor(
     fun readAt(offset: Long, length: Int): ByteArray {
         ensureOpen()
         notifyReadOffset(offset)
-        return reader.readAt(offset, length)
+        val result = reader.readAt(offset, length)
+        if (lookAhead && length > 0) {
+            notifyReadOffset(offset + length - 1)
+            val next = orderedLeaves.getOrNull(demandLeafIndex + 1)
+            if (next != null && prefetchJob?.isActive != true) {
+                prefetchJob = sessionScope?.launch {
+                    try {
+                        preloadLeafSuspending(next)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Retry on demand under the same policy.
+                    }
+                }
+            }
+        }
+        return result
     }
 
     /**
@@ -197,6 +217,9 @@ class FblSession internal constructor(
         ensureOpenCoroutine()
         val hexKey = leaf.cid.toHexKey()
         synchronized(leafCacheLock) { leafCache[hexKey] }?.let { return it }
+        if (rawLeaf != null) {
+            return getOrStartLeafDownload(requireNotNull(sessionScope), hexKey, leaf).await()
+        }
 
         local.file(leaf.pieceCid)?.let { cachedFile ->
             val payload = unwrapAndVerifyLeaf(leaf, cachedFile, cacheInMemory = true)
@@ -229,6 +252,10 @@ class FblSession internal constructor(
             ?: throw FblInvalidNodeException(
                 "no piece known for FBL block ${FblCids.encode(cid)}",
             )
+        if (rawLeaf != null) {
+            val pending = getOrStartLeafDownload(requireNotNull(sessionScope), hexKey, leaf)
+            return runBlocking { pending.await() }
+        }
 
         // Local cache hit: unwrap directly on caller thread with zero coroutine / runBlocking hop.
         local.file(leaf.pieceCid)?.let { cachedFile ->
@@ -265,6 +292,15 @@ class FblSession internal constructor(
             var selfRef: Deferred<ByteArray>? = null
             val job = scope.async(start = CoroutineStart.LAZY) {
                 try {
+                    if (rawLeaf != null) {
+                        // The raw reader verifies the entire leaf against its CID.
+                        // Never materialize through the unscoped piece downloader.
+                        val bytes = rawLeaf.invoke(leaf, leafRefFor(leaf))
+                        synchronized(leafCacheLock) {
+                            if (retainLeaves && !closed.get()) leafCache[hexKey] = bytes
+                        }
+                        return@async bytes
+                    }
                     // Foreground materialize automatically promotes any in-flight background
                     // prefetch for the same pieceCid inside NetworkStore.
                     val m = net.materialize(leafRefFor(leaf), null, TransferPriority.FOREGROUND)
@@ -404,7 +440,7 @@ class FblSession internal constructor(
     )
 
     private fun areAllPiecesResident(): Boolean =
-        local.hasBlock(manifestRef.pieceCid) &&
+        rawLeaf == null && local.hasBlock(manifestRef.pieceCid) &&
             orderedLeaves.all { leaf -> local.hasBlock(leaf.pieceCid) }
 
     private fun checkAndNotifyCompletion() {
@@ -422,12 +458,14 @@ class FblSession internal constructor(
     }
 
     private fun ensureOpen() {
+        validateScope?.invoke()
         if (closed.get()) {
             throw InterruptedIOException("FblSession for ${manifestRef.pieceCid} is closed")
         }
     }
 
     private fun ensureOpenCoroutine() {
+        validateScope?.invoke()
         if (closed.get()) {
             throw CancellationException("FblSession for ${manifestRef.pieceCid} is closed")
         }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.0
+
+- Open a policy-bound FBL playback session with verified manifest and leaf
+  reads, network invalidation, and optional one-leaf lookahead. Remote-only
+  playback bypasses local storage and the session leaf cache.
+
 ## 0.13.0
 
 - Discover Haven Vault on an explicitly trusted Wi-Fi or Ethernet network.

@@ -593,6 +593,61 @@ class FocCache private constructor(
         (remote as? RemoteStore)?.onNetworkChanged()
     }
 
+    /**
+     * Policy-bound multipart ciphertext. The outer raw CID authenticates the
+     * manifest CAR (including its piece index); rootCid identifies the inner
+     * DAG. A session never treats transient LAN bytes as installed pieces.
+     */
+    suspend fun openFblSession(
+        rootCid: String,
+        manifestContent: RawContentRef,
+        policy: RetrievalPolicy,
+        gateways: List<LanGateway> = emptyList(),
+        prefetchInBackground: Boolean = false,
+        maxLeafBytes: Int = DEFAULT_MAX_MANIFEST_BYTES.toInt(),
+    ): FblSession = withContext(Dispatchers.IO) {
+        val ref = requireNotNull(manifestContent.carPiece) { "missing manifest piece metadata" }
+        require(manifestContent.logicalSize in 1..DEFAULT_MAX_MANIFEST_BYTES && maxLeafBytes > 0)
+        val root = FblCids.decode(rootCid)
+        val epoch = rawNetwork.generation
+        val endpoints = gateways.toList()
+        fun validateScope() {
+            if (rawNetwork.closed || (policy != RetrievalPolicy.DeviceOnly && epoch != rawNetwork.generation)) {
+                throw java.io.IOException("FBL playback scope expired")
+            }
+        }
+        suspend fun block(content: RawContentRef): ByteArray {
+            return openRawContent(content, policy, endpoints).use { reader ->
+                validateScope()
+                reader.readAt(0, content.logicalSize.toInt()).also { validateScope() }
+            }
+        }
+        val manifest = CarV1.parse(block(manifestContent))
+        if (manifest.roots.size != 1 || !manifest.root.contentEquals(root)) {
+            throw FblInvalidNodeException("wrong FBL manifest root")
+        }
+        for ((cid, data) in manifest.blocks) {
+            val digest = MessageDigest.getInstance("SHA-256").digest(data).toHexKey()
+            if (cid != "01711220$digest" && cid != "01551220$digest") {
+                throw FblInvalidNodeException("invalid FBL manifest block digest")
+            }
+        }
+        val leaves = FblManifest.leafPiecesFromManifest(root, manifest.blocks)
+            ?: throw FblInvalidNodeException("missing or inconsistent FBL leaf index")
+        for (leaf in leaves) {
+            if (leaf.length !in 1L..maxLeafBytes.toLong()) {
+                throw FblLengthMismatchException("invalid or oversized FBL leaf")
+            }
+        }
+        FblSession(root, ref, manifest, leaves, local, net, pinInLocalStore = false,
+            prefetchInBackground = prefetchInBackground && policy != RetrievalPolicy.RemoteOnly,
+            retainLeaves = policy != RetrievalPolicy.RemoteOnly,
+            validateScope = ::validateScope,
+            rawLeaf = { leaf, piece ->
+                block(RawContentRef(FblCids.encode(leaf.cid), leaf.length, piece))
+            })
+    }
+
     private suspend fun createFblSession(
         rootCid: ByteArray?,
         manifestRef: PieceRef,
