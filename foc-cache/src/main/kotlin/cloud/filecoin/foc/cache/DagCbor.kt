@@ -29,9 +29,21 @@ internal object DagCbor {
         return value
     }
 
-    private class Reader(private val data: ByteArray) {
-        var pos: Int = 0
+    /** Separate COSE profile: integer labels and detached (null) payloads.
+     * DAG-CBOR callers continue to reject those encodings. */
+    internal fun coseValue(data: ByteArray, start: Int = 0): Pair<Any?, Int> {
+        val reader = Reader(data, true, start)
+        return reader.readValue(0) to reader.pos
+    }
+
+    private class Reader(private val data: ByteArray, val cose: Boolean = false, start: Int = 0) {
+        var pos: Int = start
             private set
+
+        private fun truncated(message: String): Nothing {
+            if (cose) throw java.io.EOFException(message)
+            throw FblInvalidNodeException(message)
+        }
 
         fun readValue(depth: Int): Any? {
             if (depth > 64) throw FblInvalidNodeException("CBOR nesting too deep")
@@ -41,8 +53,8 @@ internal object DagCbor {
                 1 -> -1L - value.toLongChecked()
                 2 -> {
                     val len = value.toLongChecked()
-                    if (len < 0 || pos + len > data.size) {
-                        throw FblInvalidNodeException("truncated CBOR byte string")
+                    if (len > data.size - pos) {
+                        truncated("truncated CBOR byte string")
                     }
                     val out = data.copyOfRange(pos, pos + len.toInt())
                     pos += len.toInt()
@@ -50,8 +62,8 @@ internal object DagCbor {
                 }
                 3 -> {
                     val len = value.toLongChecked()
-                    if (len < 0 || pos + len > data.size) {
-                        throw FblInvalidNodeException("truncated CBOR text string")
+                    if (len > data.size - pos) {
+                        truncated("truncated CBOR text string")
                     }
                     val out = data.copyOfRange(pos, pos + len.toInt())
                         .toString(Charsets.UTF_8)
@@ -63,6 +75,7 @@ internal object DagCbor {
                     if (count < 0 || count > 1_000_000_000L) {
                         throw FblInvalidNodeException("CBOR list too large")
                     }
+                    if (cose) require(count <= 256)
                     val items = ArrayList<Any?>(minOf(count, 4096L).toInt())
                     repeat(count.toInt()) { items.add(readValue(depth + 1)) }
                     items
@@ -72,30 +85,33 @@ internal object DagCbor {
                     if (count < 0 || count > 1_000_000_000L) {
                         throw FblInvalidNodeException("CBOR map too large")
                     }
-                    val items = LinkedHashMap<String, Any?>()
+                    if (cose) require(count <= 256)
+                    val items = LinkedHashMap<Any, Any?>()
                     repeat(count.toInt()) {
                         val key = readValue(depth + 1)
-                        if (key !is String) {
+                        if (key !is String && !(cose && key is Long)) {
                             throw FblInvalidNodeException("CBOR map key is not text")
                         }
-                        items[key] = readValue(depth + 1)
+                        if (cose) require(!items.containsKey(key)) { "duplicate COSE label" }
+                        items[requireNotNull(key)] = readValue(depth + 1)
                     }
                     items
                 }
                 6 -> {
-                    if (value != 42uL) throw FblInvalidNodeException("unsupported CBOR tag $value")
+                    if (cose || value != 42uL) throw FblInvalidNodeException("unsupported CBOR tag $value")
                     val raw = readValue(depth + 1)
                     if (raw !is ByteArray || raw.size < 2 || raw[0] != 0.toByte()) {
                         throw FblInvalidNodeException("malformed tag-42 link")
                     }
                     Link(raw.copyOfRange(1, raw.size))
                 }
+                7 -> if (cose && value == 22uL) null else throw FblInvalidNodeException("unsupported simple value")
                 else -> throw FblInvalidNodeException("unsupported CBOR major type $major")
             }
         }
 
         private fun readHead(): Pair<Int, ULong> {
-            if (pos >= data.size) throw FblInvalidNodeException("truncated CBOR")
+            if (pos >= data.size) truncated("truncated CBOR")
             val first = data[pos].toInt() and 0xFF
             pos++
             val major = first shr 5
@@ -108,7 +124,7 @@ internal object DagCbor {
                 27 -> 8
                 else -> throw FblInvalidNodeException("non-canonical or indefinite CBOR length")
             }
-            if (pos + width > data.size) throw FblInvalidNodeException("truncated CBOR")
+            if (pos + width > data.size) truncated("truncated CBOR")
             var value = 0uL
             repeat(width) {
                 value = (value shl 8) or (data[pos].toInt() and 0xFF).toULong()

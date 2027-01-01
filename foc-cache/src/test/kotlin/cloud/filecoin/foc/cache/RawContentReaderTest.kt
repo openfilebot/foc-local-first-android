@@ -62,6 +62,149 @@ class RawContentReaderTest {
     ))
     private fun serve(bytes: ByteArray) = server.enqueue(MockResponse().setBody(okio.Buffer().write(bytes)))
 
+    // foc_cache::fee::seal_stream(&plain, &[19;32], &[1,2,3,4,5,6,7], 4096)
+    private val feeKey = ByteArray(32) { 19 }
+    private val plain = ByteArray(4213) { (it % 239).toByte() }
+    private val sealedBytes by lazy {
+        val input = requireNotNull(javaClass.getResourceAsStream("/fee-rust-stream.hex"))
+        FblManifestFixture.hex(input.bufferedReader().use { it.readLines().joinToString("") })
+    }
+
+    private fun providerRef(data: ByteArray): RawContentRef {
+        val content = ref(data)
+        val cid = FblCids.decode(content.encryptedRootCid)
+        val bytes = fixtureCar(cid, cid to data)
+        val id = PieceCidVerifier.computePieceCidV2(bytes)
+        providerPieces[id] = bytes
+        return content.copy(carPiece = PieceRef(id, bytes.size.toLong(), emptyList()))
+    }
+
+    @Test fun feeWrappedRecipientAuthenticatesEvenEmptyPlaintext() = runBlocking {
+        val kek = ByteArray(32) { 17 }
+        val cek = ByteArray(32) { 23 }
+        val iv = ByteArray(12) { it.toByte() }
+        val wrap = javax.crypto.Cipher.getInstance("AESWrap")
+        wrap.init(javax.crypto.Cipher.WRAP_MODE, javax.crypto.spec.SecretKeySpec(kek, "AES"))
+        val wrapped = wrap.wrap(javax.crypto.spec.SecretKeySpec(cek, "AES"))
+        val protectedBstr = FblManifestFixture.hex("51a20103054c") + iv
+        val seal = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        seal.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(cek, "AES"),
+            javax.crypto.spec.GCMParameterSpec(128, iv))
+        seal.updateAAD(FblManifestFixture.hex("8367456e6372797074") + protectedBstr + byteArrayOf(0x40))
+        val body = seal.doFinal(ByteArray(0))
+        val envelope = FblManifestFixture.hex("d86084") + protectedBstr +
+            FblManifestFixture.hex("a0f6818340a101245828") + wrapped
+        val content = providerRef(envelope + body)
+        cache.get(requireNotNull(content.carPiece))
+        assertTrue(runCatching { cache.openFeePlayback(content, ByteArray(32), DeviceOnly) }.isFailure)
+        cache.openFeePlayback(content, kek, DeviceOnly).use {
+            assertEquals(0L, it.length)
+            assertArrayEquals(ByteArray(0), it.readAt(0, 0))
+        }
+        body[0] = (body[0].toInt() xor 1).toByte()
+        val bad = providerRef(envelope + body)
+        cache.get(requireNotNull(bad.carPiece))
+        val failure = runCatching { cache.openFeePlayback(bad, kek, DeviceOnly) }.exceptionOrNull()
+        assertTrue(failure is javax.crypto.AEADBadTagException)
+    }
+
+    @Test fun feeRejectsMalformedHeadersWithoutFallback() = runBlocking {
+        val malformed = listOf(
+            "d08345a201030103a0f6", // duplicate algorithm
+            "d08343a10103a10601f6", // partial IV
+            "d08346a20103028109a0f6", // unknown critical field
+            "d0835affffffff", // truncated oversized protected header
+        )
+        for (hex in malformed) {
+            val bytes = FblManifestFixture.hex(hex) + ByteArray(32)
+            serve(bytes)
+            assertTrue(runCatching { cache.openFeePlayback(ref(bytes), feeKey, LocalOnly, endpoints) }.isFailure)
+        }
+        assertEquals(malformed.size, server.requestCount)
+        assertEquals(0, calls.get())
+    }
+
+    @Test fun rustFeeLocalOnlyAuthenticatesCompleteChunksBeforeRelease() = runBlocking {
+        val content = ref(sealedBytes).copy(carPiece = null)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                val (a, b) = request.getHeader("Range")!!.removePrefix("bytes=").split("-").map(String::toInt)
+                return MockResponse().setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $a-$b/${sealedBytes.size}")
+                    .setBody(okio.Buffer().write(sealedBytes, a, b - a + 1))
+            }
+        }
+        assertTrue(runCatching { cache.openFeePlayback(content, ByteArray(32), LocalOnly, endpoints) }.isFailure)
+        cache.openFeePlayback(content, feeKey, LocalOnly, endpoints).use { playback ->
+            assertEquals(4213L, playback.length)
+            assertArrayEquals(plain.copyOfRange(4090, 4110), playback.readAt(4090, 20))
+            assertArrayEquals(ByteArray(0), playback.readAt(4213, 0))
+            assertTrue(runCatching { playback.readAt(Long.MAX_VALUE, 2) }.isFailure)
+            sealedBytes[sealedBytes.lastIndex] = (sealedBytes.last().toInt() xor 1).toByte()
+            val failure = runCatching { playback.readAt(4095, 2) }.exceptionOrNull()
+            assertTrue(failure is javax.crypto.AEADBadTagException)
+            val before = server.requestCount
+            cache.onNetworkChanged()
+            assertTrue(runCatching { playback.readAt(0, 1) }.isFailure)
+            assertEquals(before, server.requestCount)
+        }
+        assertEquals(0, calls.get())
+    }
+
+    @Test fun rustFeeDeviceOnlyAndRemoteOnlyAreIsolated() = runBlocking {
+        val content = providerRef(sealedBytes)
+        assertTrue(runCatching { cache.openFeePlayback(content, feeKey, DeviceOnly, endpoints) }.isFailure)
+        assertEquals(0, calls.get())
+        val carRef = requireNotNull(content.carPiece)
+        cache.get(carRef)
+        calls.set(0)
+        val offline = cache.openFeePlayback(content, feeKey, DeviceOnly, endpoints)
+        offline.use {
+            cache.onNetworkChanged()
+            assertArrayEquals(plain, it.readAt(0, plain.size))
+        }
+        assertTrue(runCatching { offline.readAt(0, 1) }.isFailure)
+        assertEquals(0, calls.get())
+        cache.openFeePlayback(content, feeKey, RemoteOnly, endpoints).use {
+            assertArrayEquals(plain.copyOfRange(1, 5), it.readAt(1, 4))
+            providerPieces.getValue(carRef.pieceCid).fill(0)
+            assertTrue(runCatching { it.readAt(1, 4) }.isFailure)
+        }
+        assertEquals(4, calls.get())
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun rustFeeAcrossFblLeavesAndTags() = runBlocking {
+        val leaves = listOf(sealedBytes.copyOfRange(0, 4100), sealedBytes.copyOfRange(4100, sealedBytes.size))
+        val tree = okio.Buffer().writeByte(0x82)
+        val index = okio.Buffer().writeByte(0xa1).writeByte(0x75).writeUtf8(FblManifest.INDEX_MARKER).writeByte(0x82)
+        for (bytes in leaves) {
+            val content = providerRef(bytes)
+            val id = requireNotNull(content.carPiece).pieceCid
+            index.writeByte(0x78).writeByte(id.length).writeUtf8(id)
+            tree.writeByte(0x82)
+            if (bytes.size > 255) tree.writeByte(0x19).writeShort(bytes.size)
+            else tree.writeByte(0x18).writeByte(bytes.size)
+            tree.write(FblManifestFixture.hex("d82a582500")).write(FblCids.decode(content.encryptedRootCid))
+        }
+        fun node(data: ByteArray) = byteArrayOf(1, 0x71, 0x12, 32) + MessageDigest.getInstance("SHA-256").digest(data)
+        val rootBlock = tree.readByteArray()
+        val indexBlock = index.readByteArray()
+        val rootCid = node(rootBlock)
+        val inner = fixtureCar(rootCid, rootCid to rootBlock, node(indexBlock) to indexBlock)
+        serve(inner)
+        leaves.forEach(::serve)
+        cache.openFblFeePlayback(FblCids.encode(rootCid), providerRef(inner), feeKey, LocalOnly, endpoints,
+            prefetchInBackground = true).use {
+            assertArrayEquals(plain.copyOfRange(3999, 4199), it.readAt(3999, 200))
+            assertArrayEquals(plain, it.readAt(0, plain.size))
+            cache.onNetworkChanged()
+            assertTrue(runCatching { it.readAt(0, 1) }.isFailure)
+        }
+        assertEquals(3, server.requestCount)
+        assertEquals(0, calls.get())
+    }
+
     @Test fun scopedMultipartSeekAndPrefetchStayOnLan() = runBlocking {
         serve(manifest)
         val file = FblManifestFixture.hex(flat.getValue("fileHex").jsonPrimitive.content)

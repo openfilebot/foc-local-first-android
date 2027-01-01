@@ -246,6 +246,29 @@ cache.openFblSession(rootCid, manifestContent, RetrievalPolicy.LocalOnly,
 LAN bytes remain transient, so this overload does not signal installation
 completion. `RemoteOnly` disables lookahead and leaf retention.
 
+### Authenticated FEE playback (0.15.0 source)
+
+Use a 32-byte content key for COSE Encrypt0, or a 32-byte key-encryption
+key for Encrypt with an A256KW recipient. The AESWrap provider is required
+for wrapped keys. The library uses AES/GCM/NoPadding for sealed chunks.
+Opening verifies the first tag, including for empty plaintext. Reads are
+plaintext-relative and return only after all touched chunks authenticate.
+
+```kotlin
+cache.openFeePlayback(content, key, RetrievalPolicy.LocalOnly, gateways).use { player ->
+    val plaintext = player.readAt(offset, count)
+}
+cache.openFblFeePlayback(rootCid, manifestContent, key, RetrievalPolicy.LocalOnly,
+    gateways, prefetchInBackground = true).use { player ->
+    val plaintext = player.readAt(offset, count)
+}
+```
+
+Keep the key local. Close the player when done and reopen network-dependent
+players after a network change. RemoteOnly checks the provider again for
+each sealed read. Neither reader stores plaintext or promotes LAN ranges
+to installed CAR pieces.
+
 ### Maven dependency
 
 For configured gateways, add the published dependency in your module's

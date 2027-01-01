@@ -87,6 +87,60 @@ class FocCache private constructor(
         policy: RetrievalPolicy,
         gateways: List<LanGateway> = emptyList(),
     ): RawContentReader = RawContentReader(content, policy, gateways.toList(), local, remote, rawNetwork)
+
+    private fun playbackScope(policy: RetrievalPolicy): () -> Unit {
+        val epoch = rawNetwork.generation
+        return {
+            if (rawNetwork.closed || (policy != RetrievalPolicy.DeviceOnly && epoch != rawNetwork.generation)) {
+                throw java.io.IOException("playback scope expired")
+            }
+        }
+    }
+
+    /** Authenticate FEE ciphertext from one raw block. No unscoped probes or fallback. */
+    suspend fun openFeePlayback(
+        content: RawContentRef,
+        key: ByteArray,
+        policy: RetrievalPolicy,
+        gateways: List<LanGateway> = emptyList(),
+    ): FeePlayback {
+        val validate = playbackScope(policy)
+        val reader = openRawContent(content, policy, gateways)
+        return FeePlayback.open(reader.length, key, reader, validate) { offset, count ->
+            if (policy == RetrievalPolicy.RemoteOnly) {
+                openRawContent(content, policy).use { fresh ->
+                    validate()
+                    fresh.readAt(offset, count)
+                }
+            } else {
+                reader.readAt(offset, count)
+            }
+        }
+    }
+
+    /** Authenticate FEE chunks across verified FBL leaves, even on partial seeks. */
+    suspend fun openFblFeePlayback(
+        rootCid: String,
+        manifestContent: RawContentRef,
+        key: ByteArray,
+        policy: RetrievalPolicy,
+        gateways: List<LanGateway> = emptyList(),
+        prefetchInBackground: Boolean = false,
+        maxLeafBytes: Int = DEFAULT_MAX_MANIFEST_BYTES.toInt(),
+    ): FeePlayback {
+        val validate = playbackScope(policy)
+        val session = openFblSession(rootCid, manifestContent, policy, gateways, prefetchInBackground, maxLeafBytes)
+        val size = try {
+            session.size()
+        } catch (e: Throwable) {
+            session.close()
+            throw e
+        }
+        return FeePlayback.open(size, key, session, validate) { offset, count ->
+            session.readAt(offset, count)
+        }
+    }
+
     private val chunkSize: Int = config.chunkSize
 
     private class CachedManifestEntry(
@@ -609,13 +663,8 @@ class FocCache private constructor(
         val ref = requireNotNull(manifestContent.carPiece) { "missing manifest piece metadata" }
         require(manifestContent.logicalSize in 1..DEFAULT_MAX_MANIFEST_BYTES && maxLeafBytes > 0)
         val root = FblCids.decode(rootCid)
-        val epoch = rawNetwork.generation
+        val validateScope = playbackScope(policy)
         val endpoints = gateways.toList()
-        fun validateScope() {
-            if (rawNetwork.closed || (policy != RetrievalPolicy.DeviceOnly && epoch != rawNetwork.generation)) {
-                throw java.io.IOException("FBL playback scope expired")
-            }
-        }
         suspend fun block(content: RawContentRef): ByteArray {
             return openRawContent(content, policy, endpoints).use { reader ->
                 validateScope()
@@ -642,7 +691,7 @@ class FocCache private constructor(
         FblSession(root, ref, manifest, leaves, local, net, pinInLocalStore = false,
             prefetchInBackground = prefetchInBackground && policy != RetrievalPolicy.RemoteOnly,
             retainLeaves = policy != RetrievalPolicy.RemoteOnly,
-            validateScope = ::validateScope,
+            validateScope = validateScope,
             rawLeaf = { leaf, piece ->
                 block(RawContentRef(FblCids.encode(leaf.cid), leaf.length, piece))
             })

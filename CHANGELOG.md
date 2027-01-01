@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.0
+
+- Add authenticated FEE playback for raw and multipart ciphertext. Apply
+  the selected retrieval policy to header probes, complete sealed chunks,
+  and FBL lookahead. Reject failed authentication before releasing bytes.
+
 ## 0.14.0
 
 - Open a policy-bound FBL playback session with verified manifest and leaf
