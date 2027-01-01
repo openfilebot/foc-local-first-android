@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.0
+
+- Add an opt-in raw ciphertext reader with policy-controlled device, LAN
+  and remote retrieval. Validate CAR offsets and HTTP ranges, and cancel
+  stale LAN reads when the network changes.
+
 ## 0.11.1
 
 - **`SeekablePiece` channel-resolve race fix.** `resolveChannelLocked` could open a
