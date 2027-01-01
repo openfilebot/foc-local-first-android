@@ -251,6 +251,24 @@ object CarV1 {
         }
     }
 
+    /** Strict single-frame layout. Unlike unwrapPayload, never accepts transformed bytes. */
+    internal fun rawOffset(file: RandomAccessFile, root: ByteArray, size: Long): Long {
+        val total = file.length()
+        file.seek(0)
+        val prefix = ByteArray(minOf(total, MAX_HEADER_PROBE_BYTES + 10L).toInt())
+        file.readFully(prefix)
+        val (roots, first) = parseHeader(prefix)
+        if (roots.size != 1 || !roots.single().contentEquals(root)) throw CarException("wrong CAR root")
+        file.seek(first.toLong())
+        val frame = ByteArray(minOf(total - first, FRAME_HEAD_BYTES.toLong()).toInt())
+        file.readFully(frame)
+        val (section, n) = readUvarint(frame, 0)
+        if (section != total - first - n || section - root.size != size ||
+            n + root.size > frame.size || !regionEquals(frame, n, root, 0, root.size)
+        ) throw CarException("invalid single-block CAR frame")
+        return total - size
+    }
+
     // -- internals --------------------------------------------------------
 
     /** Header roots + offset of the first block section. */

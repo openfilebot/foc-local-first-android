@@ -52,6 +52,14 @@ class FocCache private constructor(
     }
 
     private val net = NetworkStore(local, remote, config)
+    private val rawNetwork = RawNetwork()
+
+    /** Logical encrypted bytes, not piece bytes. Close the reader when playback ends. */
+    fun openRawContent(
+        content: RawContentRef,
+        policy: RetrievalPolicy,
+        gateways: List<LanGateway> = emptyList(),
+    ): RawContentReader = RawContentReader(content, policy, gateways.toList(), local, remote, rawNetwork)
     private val chunkSize: Int = config.chunkSize
 
     private class CachedManifestEntry(
@@ -540,6 +548,7 @@ class FocCache private constructor(
 
     /** Unregister automatic connectivity monitoring (if active) and cancel cache-owned transfers. */
     override fun close() {
+        rawNetwork.invalidate(closing = true)
         runCatching { connectivityMonitor?.close() }
         net.close()
     }
@@ -553,6 +562,7 @@ class FocCache private constructor(
      * negative empty provider-resolution cache entries.
      */
     fun onNetworkChanged() {
+        rawNetwork.invalidate()
         (remote as? RemoteStore)?.onNetworkChanged()
     }
 
